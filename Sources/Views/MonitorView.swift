@@ -38,103 +38,104 @@ struct MonitorView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                Color.black.ignoresSafeArea()
+        ZStack {
+            // CAPA DE FONDO (100% pantalla completa edge-to-edge):
+            // Video Metal, gestos táctiles del lienzo, guías y retícula de Touch AF.
+            // Al mantener los gestos aquí debajo, ningún botón del HUD oculta los controles al tocarlo.
+            GeometryReader { fullGeo in
+                ZStack {
+                    Color.black
 
-                // 1. Señal Live View procesada en GPU (Metal)
-                LiveViewCanvas(
-                    image: camera.currentFrame,
-                    activeLUT: activeLUT,
-                    fillMode: settings.fillMode,
-                    mirrorHorizontal: settings.mirrorHorizontal,
-                    mirrorVertical: settings.mirrorVertical,
-                    anamorphicRatio: settings.anamorphicRatio,
-                    zoomScale: settings.zoomScale,
-                    lutEnabled: settings.lutEnabled,
-                    lutIntensity: settings.lutIntensity,
-                    lutSplitScreen: settings.lutSplitScreen,
-                    focusPeakingEnabled: settings.focusPeakingEnabled,
-                    peakingColor: settings.peakingColor,
-                    peakingSensitivity: settings.peakingSensitivity,
-                    falseColorEnabled: settings.falseColorEnabled,
-                    zebrasEnabled: settings.zebrasEnabled,
-                    zebraThreshold: settings.zebraThreshold,
-                    monochromeEnabled: settings.monochromeEnabled
-                )
-                .ignoresSafeArea()
+                    LiveViewCanvas(
+                        image: camera.currentFrame,
+                        activeLUT: activeLUT,
+                        fillMode: settings.fillMode,
+                        mirrorHorizontal: settings.mirrorHorizontal,
+                        mirrorVertical: settings.mirrorVertical,
+                        anamorphicRatio: settings.anamorphicRatio,
+                        zoomScale: settings.zoomScale,
+                        lutEnabled: settings.lutEnabled,
+                        lutIntensity: settings.lutIntensity,
+                        lutSplitScreen: settings.lutSplitScreen,
+                        focusPeakingEnabled: settings.focusPeakingEnabled,
+                        peakingColor: settings.peakingColor,
+                        peakingSensitivity: settings.peakingSensitivity,
+                        falseColorEnabled: settings.falseColorEnabled,
+                        zebrasEnabled: settings.zebrasEnabled,
+                        zebraThreshold: settings.zebraThreshold,
+                        monochromeEnabled: settings.monochromeEnabled
+                    )
 
-                // 2. Guías de encuadre (tercios, cruz, marcos 16:9 / cine)
-                if camera.currentFrame != nil {
-                    OverlayGuidesView(settings: settings)
-                }
+                    // Receptor de gestos SOLO sobre el área libre de video (detrás del HUD)
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(
+                            SpatialTapGesture(count: 2)
+                                .onEnded { _ in
+                                    withAnimation(.easeOut(duration: 0.15)) {
+                                        settings.zoomScale = settings.zoomScale > 1.05 ? 1.0 : 2.0
+                                        baseZoomScale = settings.zoomScale
+                                    }
+                                }
+                                .exclusively(
+                                    before: SpatialTapGesture(count: 1)
+                                        .onEnded { value in
+                                            if touchAFMode && camera.currentFrame != nil {
+                                                handleTouchAutoFocus(at: value.location, in: fullGeo.size)
+                                            } else {
+                                                withAnimation(.easeInOut(duration: 0.2)) {
+                                                    if editingProperty != nil {
+                                                        editingProperty = nil
+                                                    } else {
+                                                        showHUD.toggle()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                )
+                        )
+                        .simultaneousGesture(
+                            MagnificationGesture()
+                                .onChanged { value in
+                                    let updated = baseZoomScale * value
+                                    settings.zoomScale = min(max(updated, 1.0), 4.0)
+                                }
+                                .onEnded { _ in
+                                    baseZoomScale = settings.zoomScale
+                                }
+                        )
 
-                // 3. Retícula visual del punto de enfoque táctil (Touch AF)
-                if focusReticleVisible, let pt = focusReticlePoint {
-                    focusReticleView
-                        .position(pt)
-                        .allowsHitTesting(false)
-                }
+                    if camera.currentFrame != nil {
+                        OverlayGuidesView(settings: settings)
+                    }
 
-                // 4. Estado sin señal (mientras se conecta la Nikon Z6 II)
-                if camera.currentFrame == nil {
-                    disconnectedOverlay
-                }
-
-                // 5. Scopes flotantes (Waveform / RGB Parade / Histograma) y leyenda False Color
-                if camera.currentFrame != nil {
-                    scopesAndLegendsLayer
-                }
-
-                // 6. Indicador discreto cuando el HUD está oculto
-                if !showHUD && camera.isLiveViewRunning {
-                    hiddenHUDMiniOverlay
-                }
-
-                // 7. Controles flotantes estilo Atomos Ninja + barra de exposición
-                if showHUD {
-                    hudOverlay
-                        .transition(.opacity.animation(.easeInOut(duration: 0.2)))
+                    if focusReticleVisible, let pt = focusReticlePoint {
+                        focusReticleView
+                            .position(pt)
+                            .allowsHitTesting(false)
+                    }
                 }
             }
-            .contentShape(Rectangle())
-            .gesture(
-                SpatialTapGesture(count: 2)
-                    .onEnded { _ in
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            settings.zoomScale = settings.zoomScale > 1.05 ? 1.0 : 2.0
-                            baseZoomScale = settings.zoomScale
-                        }
-                    }
-            )
-            .simultaneousGesture(
-                SpatialTapGesture(count: 1)
-                    .onEnded { value in
-                        if touchAFMode && camera.currentFrame != nil {
-                            handleTouchAutoFocus(at: value.location, in: geo.size)
-                        } else {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                if editingProperty != nil {
-                                    editingProperty = nil
-                                } else {
-                                    showHUD.toggle()
-                                }
-                            }
-                        }
-                    }
-            )
-            .simultaneousGesture(
-                MagnificationGesture()
-                    .onChanged { value in
-                        let updated = baseZoomScale * value
-                        settings.zoomScale = min(max(updated, 1.0), 4.0)
-                    }
-                    .onEnded { _ in
-                        baseZoomScale = settings.zoomScale
-                    }
-            )
+            .ignoresSafeArea()
+
+            // CAPA SUPERIOR (respeta notch / barra inferior y recibe toques con prioridad total)
+            if camera.currentFrame == nil {
+                disconnectedOverlay
+            }
+
+            if camera.currentFrame != nil {
+                scopesAndLegendsLayer
+            }
+
+            if !showHUD && camera.isLiveViewRunning {
+                hiddenHUDMiniOverlay
+            }
+
+            if showHUD {
+                hudOverlay
+                    .transition(.opacity.animation(.easeInOut(duration: 0.2)))
+            }
         }
-        .ignoresSafeArea()
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .sheet(isPresented: $showSettings) {
