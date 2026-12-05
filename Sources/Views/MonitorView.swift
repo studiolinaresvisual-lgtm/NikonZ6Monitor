@@ -1,11 +1,11 @@
 import SwiftUI
 import UIKit
 
-/// MonitorFlow v2.0 — Vista principal:
-/// - Video SIEMPRE fijo en horizontal (sin rotar ni deformarse al girar el rig en vertical).
-/// - Los íconos de los controles rotan suavemente si giras el iPhone a vertical.
-/// - Respuesta táctil instantánea de 1 toque (0 ms de espera, sin conflictos con botones).
-/// - Limpieza total e inmediata de la UI al desconectar la cámara.
+/// MonitorFlow v2.1 — Monitor dedicado de máximo rendimiento:
+/// - Deja el 100 % del control de disparo, enfoque, exposición y grabación en los botones físicos de la cámara.
+/// - Video SIEMPRE fijo en horizontal (sin rotar ni deformarse al girar la cámara en vertical).
+/// - Barra inferior limpia y directa: COLOR, LUT, SPLIT, PEAK, ZEBRA, SCOPE y MIRROR
+///   (sin TOUCH AF; FALSE y MONO ocultos de la barra principal pero disponibles en Ajustes).
 struct MonitorView: View {
     @StateObject private var camera = NikonUSBCameraManager()
     @StateObject private var settings = MonitorSettings()
@@ -14,20 +14,11 @@ struct MonitorView: View {
     @State private var showHUD: Bool = true
     @State private var showSettings: Bool = false
     @State private var showColorEditor: Bool = false
-    @State private var touchAFMode: Bool = false
     @State private var baseZoomScale: CGFloat = 1.0
     @State private var scopeData: ScopeData = .empty
 
-    // Ángulo suave solo para los íconos/etiquetas del HUD cuando se gira la cámara a vertical
+    // Ángulo suave solo para íconos del HUD cuando se gira la cámara a vertical
     @State private var controlRotationDegrees: Double = 0
-
-    // Retícula animada de enfoque táctil
-    @State private var focusReticlePoint: CGPoint?
-    @State private var focusReticleVisible: Bool = false
-    @State private var focusHideWorkItem: DispatchWorkItem?
-
-    // Control de exposición abierto (VEL, F/, ISO, EV, WB)
-    @State private var editingControl: ExposureControl?
 
     private let scopeAnalyzer = ScopeAnalyzer()
 
@@ -42,76 +33,63 @@ struct MonitorView: View {
     var body: some View {
         ZStack {
             // CAPA DE FONDO (100% pantalla completa horizontal fija):
-            // Video Metal, receptor de toque del lienzo, guías y retícula de Touch AF.
-            GeometryReader { fullGeo in
-                ZStack {
-                    Color.black
+            // Video Metal, receptor de 1 toque para mostrar/ocultar HUD y guías de encuadre.
+            ZStack {
+                Color.black
 
-                    if camera.connectionState.isConnectedOrStreaming {
-                        LiveViewCanvas(
-                            image: camera.currentFrame,
-                            activeLUT: activeLUT,
-                            fillMode: settings.fillMode,
-                            mirrorHorizontal: settings.mirrorHorizontal,
-                            mirrorVertical: settings.mirrorVertical,
-                            anamorphicRatio: settings.anamorphicRatio,
-                            zoomScale: settings.zoomScale,
-                            lutEnabled: settings.lutEnabled,
-                            lutIntensity: settings.lutIntensity,
-                            lutSplitScreen: settings.lutSplitScreen,
-                            colorGrade: settings.colorGrade,
-                            focusPeakingEnabled: settings.focusPeakingEnabled,
-                            peakingColor: settings.peakingColor,
-                            peakingSensitivity: settings.peakingSensitivity,
-                            falseColorEnabled: settings.falseColorEnabled,
-                            zebrasEnabled: settings.zebrasEnabled,
-                            zebraThreshold: settings.zebraThreshold,
-                            monochromeEnabled: settings.monochromeEnabled
-                        )
-                    }
+                if camera.connectionState.isConnectedOrStreaming {
+                    LiveViewCanvas(
+                        image: camera.currentFrame,
+                        activeLUT: activeLUT,
+                        fillMode: settings.fillMode,
+                        mirrorHorizontal: settings.mirrorHorizontal,
+                        mirrorVertical: settings.mirrorVertical,
+                        anamorphicRatio: settings.anamorphicRatio,
+                        zoomScale: settings.zoomScale,
+                        lutEnabled: settings.lutEnabled,
+                        lutIntensity: settings.lutIntensity,
+                        lutSplitScreen: settings.lutSplitScreen,
+                        colorGrade: settings.colorGrade,
+                        focusPeakingEnabled: settings.focusPeakingEnabled,
+                        peakingColor: settings.peakingColor,
+                        peakingSensitivity: settings.peakingSensitivity,
+                        falseColorEnabled: settings.falseColorEnabled,
+                        zebrasEnabled: settings.zebrasEnabled,
+                        zebraThreshold: settings.zebraThreshold,
+                        monochromeEnabled: settings.monochromeEnabled
+                    )
+                }
 
-                    // Gestos SOLO sobre el lienzo libre detrás de los botones (1 toque inmediato, 0 ms de retardo)
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .gesture(
-                            SpatialTapGesture(count: 1)
-                                .onEnded { value in
-                                    if touchAFMode && hasActiveCameraSignal {
-                                        handleTouchAutoFocus(at: value.location, in: fullGeo.size)
+                // Gestos SOLO sobre el lienzo libre detrás de los botones (1 toque inmediato, 0 ms)
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(
+                        TapGesture(count: 1)
+                            .onEnded {
+                                guard hasActiveCameraSignal else { return }
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    if showColorEditor {
+                                        showColorEditor = false
                                     } else {
-                                        withAnimation(.easeInOut(duration: 0.16)) {
-                                            if editingControl != nil {
-                                                editingControl = nil
-                                            } else if showColorEditor {
-                                                showColorEditor = false
-                                            } else if hasActiveCameraSignal {
-                                                showHUD.toggle()
-                                            }
-                                        }
+                                        showHUD.toggle()
                                     }
                                 }
-                        )
-                        .simultaneousGesture(
-                            MagnificationGesture()
-                                .onChanged { value in
-                                    guard hasActiveCameraSignal else { return }
-                                    let updated = baseZoomScale * value
-                                    settings.zoomScale = min(max(updated, 1.0), 4.0)
-                                }
-                                .onEnded { _ in
-                                    baseZoomScale = settings.zoomScale
-                                }
-                        )
+                            }
+                    )
+                    .simultaneousGesture(
+                        MagnificationGesture()
+                            .onChanged { value in
+                                guard hasActiveCameraSignal else { return }
+                                let updated = baseZoomScale * value
+                                settings.zoomScale = min(max(updated, 1.0), 4.0)
+                            }
+                            .onEnded { _ in
+                                baseZoomScale = settings.zoomScale
+                            }
+                    )
 
-                    if hasActiveCameraSignal {
-                        OverlayGuidesView(settings: settings)
-                    }
-
-                    if hasActiveCameraSignal, focusReticleVisible, let pt = focusReticlePoint {
-                        focusReticleView
-                            .position(pt)
-                            .allowsHitTesting(false)
-                    }
+                if hasActiveCameraSignal {
+                    OverlayGuidesView(settings: settings)
                 }
             }
             .ignoresSafeArea()
@@ -138,13 +116,8 @@ struct MonitorView: View {
             SettingsSheetView(settings: settings, camera: camera, lutLibrary: lutLibrary)
         }
         .onChange(of: camera.connectionState) { newState in
-            // Limpieza total inmediata al desconectar la cámara (cero controles colgados)
             if !newState.isConnectedOrStreaming {
-                editingControl = nil
                 showColorEditor = false
-                touchAFMode = false
-                focusReticleVisible = false
-                focusReticlePoint = nil
                 scopeData = .empty
                 settings.zoomScale = 1.0
                 baseZoomScale = 1.0
@@ -183,8 +156,6 @@ struct MonitorView: View {
         }
     }
 
-    /// Rota suavemente los íconos del HUD si giras la cámara + iPhone a vertical,
-    /// mientras la ventana y el video permanecen bloqueados en horizontal.
     private func updateControlRotation() {
         let orientation = UIDevice.current.orientation
         let target: Double
@@ -203,65 +174,7 @@ struct MonitorView: View {
         }
     }
 
-    // MARK: - Enfoque Táctil (Touch AF 0x9205 + 0x90C1)
-
-    private func handleTouchAutoFocus(at location: CGPoint, in viewSize: CGSize) {
-        guard let frame = camera.currentFrame,
-              viewSize.width > 0, viewSize.height > 0 else { return }
-
-        var cx = (location.x / viewSize.width) - 0.5
-        var cy = (location.y / viewSize.height) - 0.5
-        if settings.mirrorHorizontal { cx = -cx }
-        if settings.mirrorVertical { cy = -cy }
-
-        let viewAspect = viewSize.width / max(viewSize.height, 1)
-        let imgAspect = (CGFloat(frame.width) * settings.anamorphicRatio.rawValue) / max(CGFloat(frame.height), 1)
-
-        var scaleX: CGFloat = 1.0
-        var scaleY: CGFloat = 1.0
-        if settings.fillMode == .fill {
-            if imgAspect > viewAspect { scaleX = imgAspect / viewAspect }
-            else { scaleY = viewAspect / imgAspect }
-        } else {
-            if imgAspect > viewAspect { scaleY = viewAspect / imgAspect }
-            else { scaleX = imgAspect / viewAspect }
-        }
-
-        let zoom = max(settings.zoomScale, 1.0)
-        let u = (cx / (scaleX * zoom)) + 0.5
-        let v = (cy / (scaleY * zoom)) + 0.5
-
-        guard (0.0...1.0).contains(u) && (0.0...1.0).contains(v) else { return }
-
-        focusReticlePoint = location
-        withAnimation(.spring(response: 0.20, dampingFraction: 0.72)) {
-            focusReticleVisible = true
-        }
-        focusHideWorkItem?.cancel()
-        let work = DispatchWorkItem {
-            withAnimation(.easeOut(duration: 0.28)) {
-                focusReticleVisible = false
-            }
-        }
-        focusHideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
-
-        camera.touchAutoFocus(normalizedX: u, normalizedY: v)
-    }
-
-    private var focusReticleView: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 4)
-                .stroke(Color.yellow, lineWidth: 2)
-                .frame(width: 68, height: 68)
-                .shadow(color: .black.opacity(0.8), radius: 2)
-            Circle()
-                .fill(Color.yellow)
-                .frame(width: 5, height: 5)
-        }
-    }
-
-    // MARK: - Overlay mínimo cuando HUD está oculto
+    // MARK: - Overlay mínimo cuando el HUD está oculto
 
     private var hiddenHUDMiniOverlay: some View {
         VStack {
@@ -269,34 +182,19 @@ struct MonitorView: View {
                 if settings.showTelemetry {
                     telemetryBadge
                 }
-                if camera.isRecordingMovie {
-                    recIndicatorBadge
-                }
                 if settings.lutEnabled, let lut = activeLUT {
                     activeLUTBadge(name: lut.name)
                 }
                 Spacer()
-                if touchAFMode {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) { showHUD = true }
-                    } label: {
-                        Label("HUD", systemImage: "eye")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.65), in: Capsule())
-                    }
-                    .rotationEffect(.degrees(controlRotationDegrees))
-                }
             }
             .padding(.horizontal, 14)
             .padding(.top, 10)
             Spacer()
         }
+        .allowsHitTesting(false)
     }
 
-    // MARK: - Scopes y Leyenda False Color
+    // MARK: - Scopes y Leyenda False Color (si se activa desde Ajustes)
 
     private var scopesAndLegendsLayer: some View {
         VStack {
@@ -315,7 +213,7 @@ struct MonitorView: View {
                 HStack {
                     WaveformView(mode: settings.scopeMode, data: scopeData)
                         .padding(.leading, 12)
-                        .padding(.bottom, showHUD ? (showColorEditor ? 210 : 112) : 12)
+                        .padding(.bottom, showHUD ? (showColorEditor ? 185 : 68) : 12)
                     Spacer()
                 }
             }
@@ -323,17 +221,13 @@ struct MonitorView: View {
         .allowsHitTesting(false)
     }
 
-    // MARK: - HUD Principal (1 Toque Instantáneo en Cada Botón)
+    // MARK: - HUD Flotante Limpio (Solo Monitoreo)
 
     private var hudOverlay: some View {
-        VStack(spacing: 7) {
+        VStack(spacing: 8) {
             // Barra superior
             HStack(spacing: 8) {
                 statusPill
-
-                if camera.isRecordingMovie {
-                    recIndicatorBadge
-                }
 
                 if settings.showTelemetry {
                     telemetryBadge
@@ -345,7 +239,7 @@ struct MonitorView: View {
 
                 Spacer()
 
-                // Zoom rápido 1x / 2x (reemplaza doble toque para tener respuesta 0 ms en cada toque)
+                // Zoom rápido 1x / 2x para revisar enfoque
                 Button {
                     withAnimation(.easeOut(duration: 0.12)) {
                         settings.zoomScale = settings.zoomScale > 1.05 ? 1.0 : 2.0
@@ -363,7 +257,6 @@ struct MonitorView: View {
                 // Ocultar HUD
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
-                        editingControl = nil
                         showColorEditor = false
                         showHUD = false
                     }
@@ -388,7 +281,7 @@ struct MonitorView: View {
                         .rotationEffect(.degrees(controlRotationDegrees))
                 }
 
-                // Ajustes completos
+                // Ajustes completos (incluye False Color, Monocromo, Guías, .cube y Logs)
                 Button {
                     showSettings = true
                 } label: {
@@ -405,7 +298,7 @@ struct MonitorView: View {
 
             Spacer()
 
-            // Panel flotante de Edición de LUT / Color en vivo (Iluminación, Contraste, Sombras, Blancos…)
+            // Panel flotante de Edición de LUT / Color en vivo
             if showColorEditor {
                 LiveLUTEditorPanel(settings: settings, lutLibrary: lutLibrary) {
                     withAnimation(.easeInOut(duration: 0.16)) {
@@ -415,188 +308,49 @@ struct MonitorView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            // Selector horizontal de valores de exposición cuando tocas VEL / F/ / ISO / EV / WB
-            if let ctrl = editingControl, let state = camera.exposureStates[ctrl] {
-                propertyValuePickerBar(control: ctrl, state: state)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            // Barra de exposición real de la cámara (Foto o Video detectado automáticamente)
-            if !showColorEditor {
-                cameraExposureBar
-            }
-
-            // Barra inferior Atomos + controles rápidos
-            atomosBottomBar
+            // Barra inferior minimalista de monitoreo puro
+            monitorBottomBar
         }
     }
 
-    // MARK: - Barra de Exposición Real (VEL, F/, ISO, EV, WB)
-
-    private var cameraExposureBar: some View {
-        HStack(spacing: 6) {
-            Text(camera.isMovieMode ? "VID" : "FOT")
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                .foregroundStyle(.yellow)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 6)
-                .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
-
-            ForEach(ExposureControl.allCases) { control in
-                let state = camera.exposureStates[control]
-                let isSelected = editingControl == control
-                Button {
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        showColorEditor = false
-                        if editingControl == control {
-                            editingControl = nil
-                        } else {
-                            editingControl = control
-                            if state == nil {
-                                camera.refreshCameraProperties()
-                            }
-                        }
-                    }
-                } label: {
-                    VStack(spacing: 1) {
-                        Text(control.shortTitle)
-                            .font(.system(size: 8, weight: .bold, design: .monospaced))
-                            .foregroundStyle(isSelected ? .black.opacity(0.75) : .white.opacity(0.65))
-                        Text(state?.formattedCurrent ?? "—")
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .foregroundStyle(isSelected ? .black : .white)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        isSelected ? Color.yellow : Color.black.opacity(0.58),
-                        in: RoundedRectangle(cornerRadius: 8)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(Color.white.opacity(isSelected ? 0 : 0.18), lineWidth: 0.8)
-                    )
-                }
-            }
-
-            Button {
-                camera.refreshCameraProperties()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(width: 30, height: 32)
-                    .background(Color.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 8))
-            }
-        }
-        .padding(.horizontal, 12)
-    }
-
-    private func propertyValuePickerBar(control: ExposureControl, state: CameraPropertyState) -> some View {
-        VStack(spacing: 4) {
-            HStack {
-                Text("\(control.shortTitle) (\(camera.isMovieMode ? "Video" : "Foto")) — Toca un valor")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.82))
-                Spacer()
-                Button {
-                    withAnimation { editingControl = nil }
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.white.opacity(0.7))
-                }
-            }
-            .padding(.horizontal, 14)
-
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(state.supportedValues, id: \.self) { rawVal in
-                            let isCurrent = rawVal == state.currentValue
-                            Button {
-                                camera.setExposureControl(control, rawValue: rawVal)
-                            } label: {
-                                Text(PTPValueFormatter.format(property: state.property, rawValue: rawVal))
-                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(isCurrent ? .black : .white)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(
-                                        isCurrent ? Color.yellow : Color.white.opacity(0.14),
-                                        in: Capsule()
-                                    )
-                            }
-                            .id(rawVal)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                }
-                .onAppear {
-                    proxy.scrollTo(state.currentValue, anchor: .center)
-                }
-            }
-        }
-        .padding(.vertical, 8)
-        .background(Color.black.opacity(0.80), in: RoundedRectangle(cornerRadius: 14))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(Color.yellow.opacity(0.45), lineWidth: 1)
-        )
-        .padding(.horizontal, 12)
-    }
-
-    // MARK: - Barra Inferior Atomos + Editor Color + REC / Foto
-
-    private var atomosBottomBar: some View {
+    private var monitorBottomBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                // 1. Enfoque táctil en pantalla
-                atomosToolButton(title: "TOUCH AF", icon: "scope", isActive: touchAFMode) {
-                    touchAFMode.toggle()
-                }
-
-                // 2. Editor de LUT / Color en vivo
-                atomosToolButton(
+                // 1. Editor de LUT / Color en vivo
+                toolButton(
                     title: "COLOR",
                     icon: "dial.medium",
                     isActive: showColorEditor || !settings.colorGrade.isDefault
                 ) {
                     withAnimation(.easeInOut(duration: 0.16)) {
-                        editingControl = nil
                         showColorEditor.toggle()
                     }
                 }
 
-                // 3. LUT 3D ON/OFF
-                atomosToolButton(title: "LUT", icon: "camera.filters", isActive: settings.lutEnabled) {
+                // 2. LUT 3D ON/OFF
+                toolButton(title: "LUT", icon: "camera.filters", isActive: settings.lutEnabled) {
                     settings.lutEnabled.toggle()
                 }
 
-                // 4. Split Antes/Después
+                // 3. Split Antes/Después (cuando LUT o ajuste de color está activo)
                 if settings.lutEnabled || !settings.colorGrade.isDefault {
-                    atomosToolButton(title: "SPLIT", icon: "rectangle.split.2x1", isActive: settings.lutSplitScreen) {
+                    toolButton(title: "SPLIT", icon: "rectangle.split.2x1", isActive: settings.lutSplitScreen) {
                         settings.lutSplitScreen.toggle()
                     }
                 }
 
-                // 5. Focus Peaking
-                atomosToolButton(title: "PEAK", icon: "viewfinder", isActive: settings.focusPeakingEnabled) {
+                // 4. Focus Peaking
+                toolButton(title: "PEAK", icon: "viewfinder", isActive: settings.focusPeakingEnabled) {
                     settings.focusPeakingEnabled.toggle()
                 }
 
-                // 6. False Color
-                atomosToolButton(title: "FALSE", icon: "paintpalette", isActive: settings.falseColorEnabled) {
-                    settings.falseColorEnabled.toggle()
-                }
-
-                // 7. Zebras
-                atomosToolButton(title: "ZEBRA", icon: "line.diagonal", isActive: settings.zebrasEnabled) {
+                // 5. Zebras
+                toolButton(title: "ZEBRA", icon: "line.diagonal", isActive: settings.zebrasEnabled) {
                     settings.zebrasEnabled.toggle()
                 }
 
-                // 8. Scopes
-                atomosToolButton(
+                // 6. Scopes (OFF → WFM → RGB → HIST)
+                toolButton(
                     title: settings.scopeMode == .off ? "SCOPE" : settings.scopeMode.shortLabel,
                     icon: "waveform.path.ecg",
                     isActive: settings.scopeMode != .off
@@ -604,62 +358,13 @@ struct MonitorView: View {
                     settings.scopeMode = settings.scopeMode.next()
                 }
 
-                // 9. Monocromo
-                atomosToolButton(title: "MONO", icon: "circle.lefthalf.filled", isActive: settings.monochromeEnabled) {
-                    settings.monochromeEnabled.toggle()
-                }
-
-                // 10. Espejo
-                atomosToolButton(title: "MIRROR", icon: "arrow.left.and.right.righttriangle.left.righttriangle.right", isActive: settings.mirrorHorizontal) {
+                // 7. Espejo horizontal
+                toolButton(
+                    title: "MIRROR",
+                    icon: "arrow.left.and.right.righttriangle.left.righttriangle.right",
+                    isActive: settings.mirrorHorizontal
+                ) {
                     settings.mirrorHorizontal.toggle()
-                }
-
-                Divider()
-                    .frame(height: 24)
-                    .overlay(Color.white.opacity(0.25))
-                    .padding(.horizontal, 2)
-
-                // REC Video (0x920A / 0x920B)
-                Button {
-                    camera.toggleMovieRecording()
-                } label: {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 9, height: 9)
-                        Text(camera.isRecordingMovie ? "STOP" : "REC")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 11)
-                    .frame(height: 34)
-                    .background(camera.isRecordingMovie ? Color.red.opacity(0.85) : Color.white.opacity(0.14), in: Capsule())
-                }
-
-                // Auto-Foco directo
-                Button {
-                    camera.triggerAutoFocus()
-                } label: {
-                    Text("AF")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 11)
-                        .frame(height: 34)
-                        .background(.ultraThinMaterial, in: Capsule())
-                }
-
-                // Obturador Foto (0x9207)
-                Button {
-                    camera.triggerCapture()
-                } label: {
-                    ZStack {
-                        Circle()
-                            .stroke(Color.white, lineWidth: 2.5)
-                            .frame(width: 36, height: 36)
-                        Circle()
-                            .fill(Color.white)
-                            .frame(width: 26, height: 26)
-                    }
                 }
             }
             .padding(.horizontal, 12)
@@ -670,7 +375,7 @@ struct MonitorView: View {
         .padding(.bottom, 8)
     }
 
-    private func atomosToolButton(
+    private func toolButton(
         title: String,
         icon: String,
         isActive: Bool,
@@ -705,20 +410,6 @@ struct MonitorView: View {
         .background(.ultraThinMaterial, in: Capsule())
     }
 
-    private var recIndicatorBadge: some View {
-        HStack(spacing: 4) {
-            Circle()
-                .fill(Color.red)
-                .frame(width: 7, height: 7)
-            Text("REC")
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .foregroundStyle(.white)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(Color.red.opacity(0.85), in: Capsule())
-    }
-
     private var telemetryBadge: some View {
         HStack(spacing: 6) {
             Text(String(format: "%.0f fps", camera.fps))
@@ -744,7 +435,7 @@ struct MonitorView: View {
             .background(Color.yellow, in: Capsule())
     }
 
-    // MARK: - Pantalla limpia de espera (sin controles colgados cuando no hay cámara)
+    // MARK: - Pantalla limpia de espera
 
     private var disconnectedOverlay: some View {
         VStack(spacing: 14) {

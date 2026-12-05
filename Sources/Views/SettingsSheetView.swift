@@ -171,10 +171,6 @@ struct SettingsSheetView: View {
                         camera.updateLiveViewQuality(newValue)
                     }
 
-                    Button("Refrescar controles de cámara") {
-                        camera.refreshCameraProperties()
-                    }
-
                     Button("Reiniciar búsqueda USB") {
                         camera.startDiscovery()
                     }
