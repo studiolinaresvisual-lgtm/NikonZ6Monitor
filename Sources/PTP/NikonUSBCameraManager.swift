@@ -11,7 +11,7 @@ enum CameraConnectionState: Equatable {
 
     var title: String {
         switch self {
-        case .searching: return "Buscando Nikon Z6 II por USB…"
+        case .searching: return "Buscando cámara USB…"
         case .connecting(let name): return "Conectando a \(name)…"
         case .connected(let name): return "\(name) lista"
         case .streaming(let name): return name
@@ -23,14 +23,23 @@ enum CameraConnectionState: Equatable {
         if case .streaming = self { return true }
         return false
     }
+
+    var isConnectedOrStreaming: Bool {
+        switch self {
+        case .connected, .streaming: return true
+        default: return false
+        }
+    }
 }
 
-/// Gestor USB (`ImageCaptureCore`) + bucle optimizado Live View PTP + AF táctil (`0x9205`)
-/// + control de exposición (ISO, F/, Velocidad, EV, WB) y grabación de video (`0x920A`/`0x920B`).
+/// Gestor USB (`ImageCaptureCore`) con:
+/// - Modo anfitrión Nikon (`0x90C2 = 1`) para control real de ISO, Diafragma, Velocidad, EV y WB en Foto Y Video (`0xD1A8..0xD1AB`).
+/// - Cola prioritaria serializada para que ningún ajuste choque con el bucle `0x9203` (cero errores `DeviceBusy`).
+/// - Limpieza instantánea de estado al desconectar el cable USB (sin controles colgados).
 @MainActor
 final class NikonUSBCameraManager: NSObject, ObservableObject {
 
-    // MARK: - Estado publicado para la interfaz
+    // MARK: - Estado publicado
     @Published private(set) var connectionState: CameraConnectionState = .searching
     @Published private(set) var currentFrame: CGImage?
     @Published private(set) var frameTick: UInt64 = 0
@@ -40,32 +49,36 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
     @Published private(set) var logs: [String] = []
     @Published private(set) var isLiveViewRunning: Bool = false
     @Published private(set) var isRecordingMovie: Bool = false
+    @Published private(set) var isMovieMode: Bool = false
+    @Published private(set) var hostModeActive: Bool = false
 
-    // Propiedades de exposición leídas directamente de la Nikon Z6 II
-    @Published private(set) var cameraProperties: [NikonPTPProperty: CameraPropertyState] = [:]
+    /// Propiedades activas mapeadas a los 5 controles lógicos (VEL, F/, ISO, EV, WB).
+    @Published private(set) var exposureStates: [ExposureControl: CameraPropertyState] = [:]
 
-    // Dimensiones del sensor reportadas en la cabecera Live View (para Touch AF 0x9205)
     private var activeSensorWidth: Int = 6048
     private var activeSensorHeight: Int = 4032
 
-    // MARK: - Propiedades internas de ImageCaptureCore
+    // MARK: - ImageCaptureCore y Cola Serializada USB
     private var deviceBrowser: ICDeviceBrowser?
     private var connectedCamera: ICCameraDevice?
     private var transactionCounter: UInt32 = 1
 
-    // Control del bucle de baja latencia
     private var shouldStreamLiveView: Bool = false
-    private var requestInFlight: Bool = false
+    private var usbBusy: Bool = false
     private var decodeInFlight: Bool = false
     private var targetQuality: LiveViewQuality = .high
     private var consecutiveBusyCount: Int = 0
+    private var consecutiveErrorCount: Int = 0
 
-    private let decodeQueue = DispatchQueue(label: "com.nikonz6monitor.jpeg.decode", qos: .userInteractive)
+    /// Cola prioritaria: cualquier acción del usuario se ejecuta antes del siguiente cuadro `0x9203`.
+    private var priorityQueue: [(@escaping () -> Void) -> Void] = []
+
+    private let decodeQueue = DispatchQueue(label: "com.monitorflow.jpeg.decode", qos: .userInteractive)
 
     private var framesInWindow: Int = 0
     private var fpsWindowStart: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
 
-    // MARK: - Ciclo de vida
+    // MARK: - Ciclo de vida y Desconexión Limpia
 
     func startDiscovery() {
         stopDiscovery()
@@ -85,99 +98,175 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
         browser.requestControlAuthorization { [weak self] status in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.log("Autorización de control USB: \(status.rawValue)")
+                self.log("Autorización USB: \(status.rawValue)")
                 browser.start()
-                self.log("Escáner USB activo. Conecta tu Nikon Z6 II en modo MTP/PTP.")
             }
         }
     }
 
     func stopDiscovery() {
-        stopLiveView()
-        if let camera = connectedCamera {
-            camera.requestCloseSession()
-            connectedCamera = nil
+        let cam = connectedCamera
+        resetDisconnectedState(keepBrowser: false)
+        if let cam {
+            // Restaurar diales físicos de la cámara (Camera Mode = 0) al cerrar sesión
+            let endCmd = PTPCommandBuilder.makeCommand(opcode: .changeCameraMode, transactionID: nextTransactionID(), parameters: [0])
+            cam.requestSendPTPCommand(endCmd, outData: nil) { _, _, _ in
+                cam.requestCloseSession()
+            }
         }
         deviceBrowser?.stop()
         deviceBrowser?.delegate = nil
         deviceBrowser = nil
     }
 
-    // MARK: - Control de Live View (con detección automática del formato 0xD1AC)
+    /// Limpia TODO el estado de UI, caché de frames, controles y cola USB de inmediato al desconectar.
+    private func resetDisconnectedState(keepBrowser: Bool) {
+        shouldStreamLiveView = false
+        isLiveViewRunning = false
+        isRecordingMovie = false
+        isMovieMode = false
+        hostModeActive = false
+        usbBusy = false
+        decodeInFlight = false
+        consecutiveBusyCount = 0
+        consecutiveErrorCount = 0
+        priorityQueue.removeAll()
+        exposureStates.removeAll()
+        connectedCamera = nil
+        currentFrame = nil
+        fps = 0
+        lastLatencyMs = 0
+        frameResolution = "—"
+        if keepBrowser {
+            connectionState = .searching
+        }
+    }
 
-    func startLiveView(quality: LiveViewQuality? = nil) {
-        if let quality { targetQuality = quality }
-        guard let camera = connectedCamera else {
-            log("No hay cámara conectada para iniciar Live View.")
+    // MARK: - Cola Serializada Prioritaria (Cero Colisiones USB)
+
+    private func enqueuePriority(_ action: @escaping (@escaping () -> Void) -> Void) {
+        priorityQueue.append(action)
+        drainNextUSBAction()
+    }
+
+    private func drainNextUSBAction() {
+        guard !usbBusy, connectedCamera != nil else { return }
+
+        if !priorityQueue.isEmpty {
+            let nextAction = priorityQueue.removeFirst()
+            usbBusy = true
+            nextAction { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.usbBusy = false
+                    self.drainNextUSBAction()
+                }
+            }
             return
         }
 
-        let cameraName = camera.name ?? "Nikon Z6 II"
-        log("Consultando descriptor LiveViewImageSize (0xD1AC)…")
+        if shouldStreamLiveView {
+            pullNextLiveViewFrame()
+        }
+    }
 
-        // 1. Leer el tipo de dato real y valores soportados de 0xD1AC antes de escribirlo
-        sendPTP(to: camera, opcode: .getDevicePropDesc, parameters: [NikonPTPProperty.liveViewImageSize.rawValue]) { [weak self] _, payload, _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+    // MARK: - Inicialización: Host Mode (0x90C2) + Calidad 0xD1AC + Live View (0x9201)
 
-                let desiredPayload: Data
-                if let desc = PTPDevicePropDescParser.parse(property: .liveViewImageSize, data: payload) {
-                    let chosen: Int64
-                    if self.targetQuality == .high, let maxVal = desc.supportedValues.max() {
-                        chosen = maxVal
-                    } else if let minVal = desc.supportedValues.min() {
-                        chosen = minVal
+    func startLiveView(quality: LiveViewQuality? = nil) {
+        if let quality { targetQuality = quality }
+        guard let camera = connectedCamera else { return }
+        let cameraName = camera.name ?? "Cámara USB"
+
+        // Paso 1: Activar Nikon Host Mode (0x90C2, param = 1) para que la Z6 II acepte cambios desde el iPhone
+        enqueuePriority { [weak self] done in
+            guard let self else { done(); return }
+            self.log("Activando modo control anfitrión (0x90C2 = 1)…")
+            self.sendPTP(to: camera, opcode: .changeCameraMode, parameters: [1]) { code, _, error in
+                Task { @MainActor [weak self] in
+                    guard let self else { done(); return }
+                    if let error {
+                        self.log("Aviso HostMode 0x90C2: \(error.localizedDescription)")
                     } else {
-                        chosen = Int64(self.targetQuality.rawValue)
+                        self.hostModeActive = (code == nil || code == PTPResponseCode.ok.rawValue)
+                        self.log("HostMode (0x90C2) → \(self.formatCode(code))")
                     }
-                    self.log("0xD1AC soporta \(desc.supportedValues) (tipo \(desc.dataType)) → fijando \(chosen)")
-                    desiredPayload = desc.dataType.encode(chosen)
-                } else {
-                    var fallback = self.targetQuality.rawValue
-                    desiredPayload = Data(bytes: &fallback, count: 1)
+                    done()
                 }
+            }
+        }
 
-                // 2. Aplicar calidad de Live View
-                self.sendPTP(
-                    to: camera,
-                    opcode: .setDevicePropValue,
-                    parameters: [NikonPTPProperty.liveViewImageSize.rawValue],
-                    outData: desiredPayload
-                ) { [weak self] code, _, error in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if let error {
-                            self.log("Aviso 0xD1AC: \(error.localizedDescription)")
-                        } else {
-                            self.log("Set 0xD1AC → \(self.formatCode(code))")
+        // Paso 2: Leer LiveViewSelector (0xD1A6) para detectar si la cámara está en modo Foto (0) o Video (1)
+        enqueuePriority { [weak self] done in
+            guard let self else { done(); return }
+            self.sendPTP(to: camera, opcode: .getDevicePropDesc, parameters: [NikonPTPProperty.liveViewSelector.rawValue]) { _, payload, _ in
+                Task { @MainActor [weak self] in
+                    if let self, let desc = PTPDevicePropDescParser.parse(property: .liveViewSelector, data: payload) {
+                        self.isMovieMode = (desc.currentValue == 1)
+                        self.log("Modo cámara detectado (0xD1A6): \(self.isMovieMode ? "VIDEO" : "FOTO")")
+                    }
+                    done()
+                }
+            }
+        }
+
+        // Paso 3: Configurar tamaño Live View (0xD1AC) usando el tipo de dato exacto reportado por el firmware
+        enqueuePriority { [weak self] done in
+            guard let self else { done(); return }
+            self.sendPTP(to: camera, opcode: .getDevicePropDesc, parameters: [NikonPTPProperty.liveViewImageSize.rawValue]) { _, payload, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { done(); return }
+                    let desiredPayload: Data
+                    if let desc = PTPDevicePropDescParser.parse(property: .liveViewImageSize, data: payload) {
+                        let chosen = (self.targetQuality == .high)
+                            ? (desc.supportedValues.max() ?? Int64(self.targetQuality.rawValue))
+                            : (desc.supportedValues.min() ?? Int64(self.targetQuality.rawValue))
+                        self.log("0xD1AC soporta \(desc.supportedValues) → fijando \(chosen)")
+                        desiredPayload = desc.dataType.encode(chosen)
+                    } else {
+                        var fallback = self.targetQuality.rawValue
+                        desiredPayload = Data(bytes: &fallback, count: 1)
+                    }
+
+                    self.sendPTP(
+                        to: camera,
+                        opcode: .setDevicePropValue,
+                        parameters: [NikonPTPProperty.liveViewImageSize.rawValue],
+                        outData: desiredPayload
+                    ) { setCode, _, _ in
+                        Task { @MainActor [weak self] in
+                            self?.log("Set 0xD1AC → \(self?.formatCode(setCode) ?? "—")")
+                            done()
                         }
+                    }
+                }
+            }
+        }
 
-                        // 3. Iniciar Live View (0x9201)
-                        self.sendPTP(to: camera, opcode: .startLiveView) { [weak self] startCode, _, startError in
-                            Task { @MainActor [weak self] in
-                                guard let self else { return }
-                                if let startError {
-                                    self.log("Error en StartLiveView (0x9201): \(startError.localizedDescription)")
-                                    self.connectionState = .error("Error al iniciar Live View")
-                                    return
-                                }
+        // Paso 4: Iniciar Live View (0x9201) y cargar controles de exposición
+        enqueuePriority { [weak self] done in
+            guard let self else { done(); return }
+            self.sendPTP(to: camera, opcode: .startLiveView) { startCode, _, startError in
+                Task { @MainActor [weak self] in
+                    guard let self else { done(); return }
+                    if let startError {
+                        self.log("Error StartLiveView: \(startError.localizedDescription)")
+                        self.connectionState = .error("Error al iniciar Live View")
+                        done()
+                        return
+                    }
+                    self.log("StartLiveView (0x9201) → \(self.formatCode(startCode))")
+                    self.shouldStreamLiveView = true
+                    self.isLiveViewRunning = true
+                    self.consecutiveBusyCount = 0
+                    self.consecutiveErrorCount = 0
+                    self.framesInWindow = 0
+                    self.fpsWindowStart = CFAbsoluteTimeGetCurrent()
+                    self.connectionState = .streaming(cameraName)
+                    self.refreshCameraProperties()
 
-                                self.log("StartLiveView (0x9201) → \(self.formatCode(startCode))")
-                                self.shouldStreamLiveView = true
-                                self.isLiveViewRunning = true
-                                self.consecutiveBusyCount = 0
-                                self.framesInWindow = 0
-                                self.fpsWindowStart = CFAbsoluteTimeGetCurrent()
-                                self.connectionState = .streaming(cameraName)
-
-                                // Leer ISO, Diafragma, Velocidad, EV y WB de la cámara
-                                self.refreshCameraProperties()
-
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-                                    self?.requestNextFrame()
-                                }
-                            }
-                        }
+                    // Breve respiro de 100 ms para que el sensor abra el buffer Live View
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
+                        done()
                     }
                 }
             }
@@ -187,16 +276,16 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
     func stopLiveView() {
         shouldStreamLiveView = false
         isLiveViewRunning = false
-        requestInFlight = false
         fps = 0
-
         guard let camera = connectedCamera else { return }
-        log("Deteniendo Live View (0x9202)…")
-        sendPTP(to: camera, opcode: .endLiveView) { [weak self] code, _, _ in
-            Task { @MainActor [weak self] in
-                self?.log("EndLiveView (0x9202) → \(self?.formatCode(code) ?? "—")")
-                if let name = self?.connectedCamera?.name {
-                    self?.connectionState = .connected(name)
+        enqueuePriority { [weak self] done in
+            self?.sendPTP(to: camera, opcode: .endLiveView) { code, _, _ in
+                Task { @MainActor [weak self] in
+                    self?.log("EndLiveView (0x9202) → \(self?.formatCode(code) ?? "—")")
+                    if let name = self?.connectedCamera?.name {
+                        self?.connectionState = .connected(name)
+                    }
+                    done()
                 }
             }
         }
@@ -207,44 +296,57 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
         targetQuality = quality
         if isLiveViewRunning {
             stopLiveView()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                 self?.startLiveView(quality: quality)
             }
         }
     }
 
-    // MARK: - Enfoque Táctil (Touch AF 0x9205 + 0x90C1)
+    // MARK: - Lectura y Escritura Real de Controles de Cámara (Foto y Video)
 
-    /// Coloca el punto de enfoque en la coordenada normalizada (0..1, 0..1) de la imagen
-    /// y dispara el auto-foco en la Nikon Z6 II.
-    func touchAutoFocus(normalizedX: CGFloat, normalizedY: CGFloat) {
+    func refreshCameraProperties() {
         guard let camera = connectedCamera else { return }
 
-        let clampedX = min(max(normalizedX, 0.02), 0.98)
-        let clampedY = min(max(normalizedY, 0.02), 0.98)
-
-        let sensorX = UInt32(clampedX * CGFloat(activeSensorWidth))
-        let sensorY = UInt32(clampedY * CGFloat(activeSensorHeight))
-
-        log("Touch AF → sensor (\(sensorX), \(sensorY)) de \(activeSensorWidth)×\(activeSensorHeight)")
-
-        // 1. Mover zona de enfoque (0x9205 ChangeAfArea)
-        sendPTP(to: camera, opcode: .changeAfArea, parameters: [sensorX, sensorY]) { [weak self] code, _, error in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let error {
-                    self.log("Error ChangeAfArea (0x9205): \(error.localizedDescription)")
-                    return
+        // Primero refrescamos el modo actual Foto/Video (0xD1A6)
+        enqueuePriority { [weak self] done in
+            guard let self else { done(); return }
+            self.sendPTP(to: camera, opcode: .getDevicePropDesc, parameters: [NikonPTPProperty.liveViewSelector.rawValue]) { _, payload, _ in
+                Task { @MainActor [weak self] in
+                    if let self, let desc = PTPDevicePropDescParser.parse(property: .liveViewSelector, data: payload) {
+                        self.isMovieMode = (desc.currentValue == 1)
+                    }
+                    done()
                 }
-                self.log("ChangeAfArea (0x9205) → \(self.formatCode(code))")
+            }
+        }
 
-                // 2. Ejecutar auto-foco en el nuevo punto (0x90C1 AfDrive)
-                self.sendPTP(to: camera, opcode: .afDrive) { [weak self] afCode, _, afError in
+        // Luego leemos cada control usando la propiedad de Video (0xD1A8..AB) o Foto según el modo actual
+        for control in ExposureControl.allCases {
+            enqueuePriority { [weak self] done in
+                guard let self else { done(); return }
+                let primary = control.preferredProperty(isMovieMode: self.isMovieMode)
+                self.sendPTP(to: camera, opcode: .getDevicePropDesc, parameters: [primary.rawValue]) { _, payload, _ in
                     Task { @MainActor [weak self] in
-                        if let afError {
-                            self?.log("Error AfDrive: \(afError.localizedDescription)")
+                        guard let self else { done(); return }
+                        if let parsed = PTPDevicePropDescParser.parse(property: primary, data: payload),
+                           parsed.supportedValues.count > 1 || parsed.isWritable {
+                            self.exposureStates[control] = parsed
+                            done()
+                            return
+                        }
+
+                        // Si la propiedad primaria no devolvió opciones, probar alternativa (Foto <-> Video)
+                        if let fallback = control.fallbackProperty(isMovieMode: self.isMovieMode) {
+                            self.sendPTP(to: camera, opcode: .getDevicePropDesc, parameters: [fallback.rawValue]) { _, fbPayload, _ in
+                                Task { @MainActor [weak self] in
+                                    if let self, let fbParsed = PTPDevicePropDescParser.parse(property: fallback, data: fbPayload) {
+                                        self.exposureStates[control] = fbParsed
+                                    }
+                                    done()
+                                }
+                            }
                         } else {
-                            self?.log("AfDrive (0x90C1) → \(self?.formatCode(afCode) ?? "—")")
+                            done()
                         }
                     }
                 }
@@ -252,74 +354,107 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Lectura y Modificación de Ajustes de la Cámara (ISO, F/, Velocidad, EV, WB)
-
-    private let controllableProperties: [NikonPTPProperty] = [
-        .exposureIndexISO,
-        .fNumber,
-        .shutterSpeed,
-        .exposureBias,
-        .whiteBalance
-    ]
-
-    func refreshCameraProperties() {
-        guard let camera = connectedCamera else { return }
-        for prop in controllableProperties {
-            fetchPropertyDescriptor(prop, from: camera)
-        }
-    }
-
-    private func fetchPropertyDescriptor(_ property: NikonPTPProperty, from camera: ICCameraDevice) {
-        sendPTP(to: camera, opcode: .getDevicePropDesc, parameters: [property.rawValue]) { [weak self] code, payload, error in
-            Task { @MainActor [weak self] in
-                guard let self, error == nil else { return }
-                if let parsed = PTPDevicePropDescParser.parse(property: property, data: payload) {
-                    self.cameraProperties[property] = parsed
-                } else if let code, code != PTPResponseCode.ok.rawValue {
-                    self.log("Prop \(property.shortTitle) → \(self.formatCode(code))")
-                }
-            }
-        }
-    }
-
-    func setCameraProperty(_ property: NikonPTPProperty, rawValue: Int64) {
+    func setExposureControl(_ control: ExposureControl, rawValue: Int64) {
         guard let camera = connectedCamera,
-              let state = cameraProperties[property] else { return }
+              let state = exposureStates[control] else { return }
 
+        let targetProp = state.property
         let encoded = state.dataType.encode(rawValue)
-        let label = PTPValueFormatter.format(property: property, rawValue: rawValue)
-        log("Cambiando \(property.shortTitle) → \(label)…")
+        let label = PTPValueFormatter.format(property: targetProp, rawValue: rawValue)
 
-        sendPTP(
-            to: camera,
-            opcode: .setDevicePropValue,
-            parameters: [property.rawValue],
-            outData: encoded
-        ) { [weak self] code, _, error in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let error {
-                    self.log("Error al cambiar \(property.shortTitle): \(error.localizedDescription)")
-                } else {
-                    self.log("Set \(property.shortTitle) → \(self.formatCode(code))")
-                    // Refrescar el valor real confirmado por la cámara
-                    self.fetchPropertyDescriptor(property, from: camera)
+        enqueuePriority { [weak self] done in
+            guard let self else { done(); return }
+            self.log("Aplicando \(control.shortTitle) (\(String(format: "0x%04X", targetProp.rawValue))) → \(label)…")
+
+            self.sendPTP(
+                to: camera,
+                opcode: .setDevicePropValue,
+                parameters: [targetProp.rawValue],
+                outData: encoded
+            ) { code, _, error in
+                Task { @MainActor [weak self] in
+                    guard let self else { done(); return }
+                    if let error {
+                        self.log("Error \(control.shortTitle): \(error.localizedDescription)")
+                        done()
+                        return
+                    }
+
+                    self.log("Set \(control.shortTitle) → \(self.formatCode(code))")
+
+                    // Si respondió AccessDenied (0x200F), reactivar HostMode (0x90C2 = 1) y reintentar una vez
+                    if code == PTPResponseCode.accessDenied.rawValue {
+                        self.sendPTP(to: camera, opcode: .changeCameraMode, parameters: [1]) { _, _, _ in
+                            self.sendPTP(
+                                to: camera,
+                                opcode: .setDevicePropValue,
+                                parameters: [targetProp.rawValue],
+                                outData: encoded
+                            ) { retryCode, _, _ in
+                                Task { @MainActor [weak self] in
+                                    self?.log("Reintento \(control.shortTitle) → \(self?.formatCode(retryCode) ?? "—")")
+                                    self?.readBackControl(control, property: targetProp, camera: camera, done: done)
+                                }
+                            }
+                        }
+                    } else {
+                        self.readBackControl(control, property: targetProp, camera: camera, done: done)
+                    }
                 }
             }
         }
     }
 
-    // MARK: - Controles rápidos (AF, Foto, Grabación de Video)
+    private func readBackControl(
+        _ control: ExposureControl,
+        property: NikonPTPProperty,
+        camera: ICCameraDevice,
+        done: @escaping () -> Void
+    ) {
+        sendPTP(to: camera, opcode: .getDevicePropDesc, parameters: [property.rawValue]) { [weak self] _, payload, _ in
+            Task { @MainActor [weak self] in
+                if let self, let parsed = PTPDevicePropDescParser.parse(property: property, data: payload) {
+                    self.exposureStates[control] = parsed
+                }
+                done()
+            }
+        }
+    }
+
+    // MARK: - Enfoque Táctil (Touch AF 0x9205 + 0x90C1), Foto y REC Video
+
+    func touchAutoFocus(normalizedX: CGFloat, normalizedY: CGFloat) {
+        guard let camera = connectedCamera else { return }
+        let cx = min(max(normalizedX, 0.02), 0.98)
+        let cy = min(max(normalizedY, 0.02), 0.98)
+        let sensorX = UInt32(cx * CGFloat(activeSensorWidth))
+        let sensorY = UInt32(cy * CGFloat(activeSensorHeight))
+
+        enqueuePriority { [weak self] done in
+            guard let self else { done(); return }
+            self.log("Touch AF → (\(sensorX), \(sensorY))")
+            self.sendPTP(to: camera, opcode: .changeAfArea, parameters: [sensorX, sensorY]) { code, _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { done(); return }
+                    self.log("ChangeAfArea → \(self.formatCode(code))")
+                    self.sendPTP(to: camera, opcode: .afDrive) { afCode, _, _ in
+                        Task { @MainActor [weak self] in
+                            self?.log("AfDrive → \(self?.formatCode(afCode) ?? "—")")
+                            done()
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     func triggerAutoFocus() {
         guard let camera = connectedCamera else { return }
-        log("Enviando Auto-Foco (0x90C1)…")
-        sendPTP(to: camera, opcode: .afDrive) { [weak self] code, _, error in
-            Task { @MainActor [weak self] in
-                if let error {
-                    self?.log("Error AF: \(error.localizedDescription)")
-                } else {
+        enqueuePriority { [weak self] done in
+            self?.sendPTP(to: camera, opcode: .afDrive) { code, _, _ in
+                Task { @MainActor [weak self] in
                     self?.log("AF (0x90C1) → \(self?.formatCode(code) ?? "—")")
+                    done()
                 }
             }
         }
@@ -327,13 +462,11 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
 
     func triggerCapture() {
         guard let camera = connectedCamera else { return }
-        log("Disparando foto en tarjeta (0x9207)…")
-        sendPTP(to: camera, opcode: .initiateCaptureRecInMedia, parameters: [0xFFFFFFFF, 0x00000000]) { [weak self] code, _, error in
-            Task { @MainActor [weak self] in
-                if let error {
-                    self?.log("Error disparo: \(error.localizedDescription)")
-                } else {
-                    self?.log("Disparo (0x9207) → \(self?.formatCode(code) ?? "—")")
+        enqueuePriority { [weak self] done in
+            self?.sendPTP(to: camera, opcode: .initiateCaptureRecInMedia, parameters: [0xFFFFFFFF, 0x00000000]) { code, _, _ in
+                Task { @MainActor [weak self] in
+                    self?.log("Disparo Foto (0x9207) → \(self?.formatCode(code) ?? "—")")
+                    done()
                 }
             }
         }
@@ -343,55 +476,70 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
         guard let camera = connectedCamera else { return }
         let starting = !isRecordingMovie
         let opcode: NikonPTPOpcode = starting ? .startMovieRecInCard : .endMovieRec
-        log(starting ? "Iniciando grabación de video en tarjeta (0x920A)…" : "Deteniendo grabación de video (0x920B)…")
 
-        sendPTP(to: camera, opcode: opcode) { [weak self] code, _, error in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let error {
-                    self.log("Error REC video: \(error.localizedDescription)")
-                    return
-                }
-                self.log("\(starting ? "StartMovieRec" : "EndMovieRec") → \(self.formatCode(code))")
-                if code == nil || code == PTPResponseCode.ok.rawValue {
-                    self.isRecordingMovie = starting
+        enqueuePriority { [weak self] done in
+            guard let self else { done(); return }
+            self.sendPTP(to: camera, opcode: opcode) { code, _, error in
+                Task { @MainActor [weak self] in
+                    guard let self else { done(); return }
+                    if let error {
+                        self.log("Error REC: \(error.localizedDescription)")
+                    } else {
+                        self.log("\(starting ? "REC Start" : "REC Stop") → \(self.formatCode(code))")
+                        if code == nil || code == PTPResponseCode.ok.rawValue {
+                            self.isRecordingMovie = starting
+                        }
+                    }
+                    done()
                 }
             }
         }
     }
 
-    // MARK: - Bucle optimizado de baja latencia (0x9203)
+    // MARK: - Bucle Live View Serializado (0x9203) con Watchdog de Desconexión
 
-    private func requestNextFrame() {
-        guard shouldStreamLiveView, !requestInFlight, let camera = connectedCamera else { return }
-        requestInFlight = true
+    private func pullNextLiveViewFrame() {
+        guard shouldStreamLiveView, !usbBusy, let camera = connectedCamera else { return }
+        usbBusy = true
         let startTime = CFAbsoluteTimeGetCurrent()
 
         sendPTP(to: camera, opcode: .getLiveViewImage) { [weak self] code, payload, error in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.requestInFlight = false
+                self.usbBusy = false
 
-                guard self.shouldStreamLiveView else { return }
+                guard self.shouldStreamLiveView, self.connectedCamera != nil else { return }
 
                 if let error {
-                    self.log("Error en GetLiveViewImage: \(error.localizedDescription)")
-                    self.scheduleRetry(delay: 0.15)
+                    self.consecutiveErrorCount += 1
+                    self.log("Error USB LiveView (\(self.consecutiveErrorCount)): \(error.localizedDescription)")
+                    if self.consecutiveErrorCount >= 4 {
+                        self.log("Conexión USB perdida — limpiando interfaz.")
+                        self.resetDisconnectedState(keepBrowser: true)
+                        return
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                        self?.drainNextUSBAction()
+                    }
                     return
                 }
 
+                self.consecutiveErrorCount = 0
+
                 if code == PTPResponseCode.deviceBusy.rawValue {
                     self.consecutiveBusyCount += 1
-                    let backoff = min(0.02 * Double(self.consecutiveBusyCount), 0.12)
-                    self.scheduleRetry(delay: backoff)
+                    let backoff = min(0.02 * Double(self.consecutiveBusyCount), 0.10)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + backoff) { [weak self] in
+                        self?.drainNextUSBAction()
+                    }
                     return
                 }
 
                 self.consecutiveBusyCount = 0
                 let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000.0)
 
-                // Pedimos el siguiente cuadro inmediatamente para solapar transferencia USB y decodificación JPEG
-                self.requestNextFrame()
+                // Ejecutar inmediatamente la siguiente acción prioritaria o el siguiente frame USB
+                self.drainNextUSBAction()
 
                 guard !self.decodeInFlight, !payload.isEmpty else { return }
                 self.decodeInFlight = true
@@ -403,6 +551,8 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.decodeInFlight = false
+                        // Si la cámara se desconectó mientras decodificábamos, descartar el cuadro viejo
+                        guard self.connectedCamera != nil, self.shouldStreamLiveView else { return }
                         if let extracted {
                             self.activeSensorWidth = extracted.sensorWidth
                             self.activeSensorHeight = extracted.sensorHeight
@@ -417,12 +567,6 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
                     }
                 }
             }
-        }
-    }
-
-    private func scheduleRetry(delay: TimeInterval) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.requestNextFrame()
         }
     }
 
@@ -470,7 +614,7 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Logs de diagnóstico en pantalla
+    // MARK: - Logs de diagnóstico
 
     func clearLogs() {
         logs.removeAll()
@@ -514,18 +658,9 @@ extension NikonUSBCameraManager: ICDeviceBrowserDelegate {
     nonisolated func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if self.connectedCamera == device {
+            if self.connectedCamera == device || self.connectedCamera == nil {
                 self.log("Cámara desconectada: \(device.name ?? "USB")")
-                self.shouldStreamLiveView = false
-                self.isLiveViewRunning = false
-                self.isRecordingMovie = false
-                self.requestInFlight = false
-                self.connectedCamera = nil
-                self.currentFrame = nil
-                self.cameraProperties.removeAll()
-                self.fps = 0
-                self.frameResolution = "—"
-                self.connectionState = .searching
+                self.resetDisconnectedState(keepBrowser: true)
             }
         }
     }
@@ -537,13 +672,13 @@ extension NikonUSBCameraManager: ICCameraDeviceDelegate {
     nonisolated func device(_ device: ICDevice, didOpenSessionWithError error: Error?) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let name = device.name ?? "Nikon Z6 II"
+            let name = device.name ?? "Cámara USB"
             if let error {
                 self.log("Error abriendo sesión USB: \(error.localizedDescription)")
                 self.connectionState = .error("No se pudo abrir sesión USB")
                 return
             }
-            self.log("Sesión USB abierta con \(name). Iniciando Live View automáticamente…")
+            self.log("Sesión USB abierta con \(name). Iniciando Live View y Host Mode…")
             self.connectionState = .connected(name)
             self.startLiveView()
         }
@@ -553,12 +688,8 @@ extension NikonUSBCameraManager: ICCameraDeviceDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.log("Sesión USB cerrada.")
-            self.shouldStreamLiveView = false
-            self.isLiveViewRunning = false
-            self.isRecordingMovie = false
-            self.requestInFlight = false
             if self.connectedCamera == device {
-                self.connectionState = .searching
+                self.resetDisconnectedState(keepBrowser: true)
             }
         }
     }
@@ -568,20 +699,14 @@ extension NikonUSBCameraManager: ICCameraDeviceDelegate {
             guard let self else { return }
             if self.connectedCamera == device {
                 self.log("Dispositivo removido del bus USB.")
-                self.shouldStreamLiveView = false
-                self.isLiveViewRunning = false
-                self.isRecordingMovie = false
-                self.connectedCamera = nil
-                self.currentFrame = nil
-                self.cameraProperties.removeAll()
-                self.connectionState = .searching
+                self.resetDisconnectedState(keepBrowser: true)
             }
         }
     }
 
     nonisolated func deviceDidBecomeReady(withCompleteContentCatalog camera: ICCameraDevice) {
         Task { @MainActor [weak self] in
-            self?.log("Catálogo de archivos de cámara listo.")
+            self?.log("Catálogo de archivos listo.")
         }
     }
 

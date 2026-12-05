@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 
-// MARK: - Códigos PTP de Nikon Z6 II (ISO 15740 + Extensiones Nikon)
+// MARK: - Códigos PTP de Nikon Z6 II (ISO 15740 + Extensiones Serie Z)
 
 enum NikonPTPOpcode: UInt16 {
     case getDeviceInfo = 0x1001
@@ -10,8 +10,9 @@ enum NikonPTPOpcode: UInt16 {
     case getDevicePropValue = 0x1015
     case setDevicePropValue = 0x1016
 
-    // Extensiones propietarias de Nikon para Live View, AF táctil, Foto y Video
+    // Extensiones propietarias de Nikon para control anfitrión, Live View, AF táctil, Foto y Video
     case afDrive = 0x90C1
+    case changeCameraMode = 0x90C2       // Param1: 0 = Camera Mode, 1 = Host Mode (control desde iPhone)
     case deviceReady = 0x90C8
     case startLiveView = 0x9201
     case endLiveView = 0x9202
@@ -24,27 +25,77 @@ enum NikonPTPOpcode: UInt16 {
 }
 
 enum NikonPTPProperty: UInt32, CaseIterable, Identifiable {
+    // Propiedades de Foto (ISO 15740 + Nikon)
     case whiteBalance = 0x5005
     case fNumber = 0x5007
     case exposureIndexISO = 0x500F
     case exposureBias = 0x5010
     case shutterSpeed = 0xD100
+
+    // Propiedades de Video (Nikon Serie Z / DSLR en modo Movie)
+    case movieShutterSpeed = 0xD1A8
+    case movieFNumber = 0xD1A9
+    case movieISO = 0xD1AA
+    case movieExposureBias = 0xD1AB
+
+    // Estado y tamaño Live View
     case liveViewStatus = 0xD1A2
-    case liveViewSelector = 0xD1A6   // 0 = Foto, 1 = Video
-    case liveViewImageSize = 0xD1AC  // 1 = VGA, 2 = XGA (~1024x680)
+    case liveViewSelector = 0xD1A6       // 0 = Foto, 1 = Video
+    case liveViewImageSize = 0xD1AC      // 1 = VGA, 2 = XGA (~1024x680)
 
     var id: UInt32 { rawValue }
 
     var shortTitle: String {
         switch self {
-        case .exposureIndexISO: return "ISO"
-        case .fNumber: return "F/"
-        case .shutterSpeed: return "VEL"
-        case .exposureBias: return "EV"
+        case .exposureIndexISO, .movieISO: return "ISO"
+        case .fNumber, .movieFNumber: return "F/"
+        case .shutterSpeed, .movieShutterSpeed: return "VEL"
+        case .exposureBias, .movieExposureBias: return "EV"
         case .whiteBalance: return "WB"
         case .liveViewImageSize: return "LV"
         case .liveViewStatus: return "LVS"
         case .liveViewSelector: return "MODO"
+        }
+    }
+}
+
+/// Controles lógicos de exposición unificados (la app elige automáticamente el código Foto o Video de la Z6 II).
+enum ExposureControl: String, CaseIterable, Identifiable {
+    case shutter
+    case aperture
+    case iso
+    case ev
+    case whiteBalance
+
+    var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .shutter: return "VEL"
+        case .aperture: return "F/"
+        case .iso: return "ISO"
+        case .ev: return "EV"
+        case .whiteBalance: return "WB"
+        }
+    }
+
+    func preferredProperty(isMovieMode: Bool) -> NikonPTPProperty {
+        switch self {
+        case .shutter: return isMovieMode ? .movieShutterSpeed : .shutterSpeed
+        case .aperture: return isMovieMode ? .movieFNumber : .fNumber
+        case .iso: return isMovieMode ? .movieISO : .exposureIndexISO
+        case .ev: return isMovieMode ? .movieExposureBias : .exposureBias
+        case .whiteBalance: return .whiteBalance
+        }
+    }
+
+    func fallbackProperty(isMovieMode: Bool) -> NikonPTPProperty? {
+        switch self {
+        case .shutter: return isMovieMode ? .shutterSpeed : .movieShutterSpeed
+        case .aperture: return isMovieMode ? .fNumber : .movieFNumber
+        case .iso: return isMovieMode ? .exposureIndexISO : .movieISO
+        case .ev: return isMovieMode ? .exposureBias : .movieExposureBias
+        case .whiteBalance: return nil
         }
     }
 }
@@ -68,8 +119,8 @@ enum PTPResponseCode: UInt16 {
         case .parameterNotSupported: return "Parámetro no soportado (0x2006)"
         case .accessDenied: return "Acceso denegado (0x200F)"
         case .deviceBusy: return "Cámara ocupada (0x2019)"
-        case .invalidDevicePropFormat: return "Formato de propiedad inválido (0x201B)"
-        case .invalidDevicePropValue: return "Valor de propiedad inválido (0x201C)"
+        case .invalidDevicePropFormat: return "Formato inválido (0x201B)"
+        case .invalidDevicePropValue: return "Valor inválido (0x201C)"
         case .nikonLiveViewNotStarted: return "Live View no iniciado (0xA004)"
         }
     }
@@ -93,7 +144,6 @@ enum PTPDataType: UInt16 {
         }
     }
 
-    /// Empaqueta un valor entero en Little-Endian con el ancho exacto exigido por la cámara.
     func encode(_ value: Int64) -> Data {
         var data = Data(capacity: byteWidth)
         switch self {
@@ -120,7 +170,6 @@ enum PTPDataType: UInt16 {
     }
 }
 
-/// Estado leído dinámicamente desde `GetDevicePropDesc (0x1014)` de la Nikon Z6 II.
 struct CameraPropertyState: Equatable {
     let property: NikonPTPProperty
     let dataType: PTPDataType
@@ -145,7 +194,6 @@ enum PTPDevicePropDescParser {
             return nil
         }
 
-        // Saltar FactoryDefaultValue y leer CurrentValue
         guard readTypedInt(data, type: dataType, offset: &offset) != nil,
               let current = readTypedInt(data, type: dataType, offset: &offset) else {
             return nil
@@ -154,7 +202,6 @@ enum PTPDevicePropDescParser {
         var supported: [Int64] = []
         if let formFlag = readUInt8(data, offset: &offset) {
             if formFlag == 0x01 {
-                // Range Form: Min, Max, Step
                 if let minVal = readTypedInt(data, type: dataType, offset: &offset),
                    let maxVal = readTypedInt(data, type: dataType, offset: &offset),
                    let step = readTypedInt(data, type: dataType, offset: &offset),
@@ -168,7 +215,6 @@ enum PTPDevicePropDescParser {
                     }
                 }
             } else if formFlag == 0x02 {
-                // Enumeration Form: Count (UInt16) + N valores
                 if let count = readUInt16(data, offset: &offset) {
                     supported.reserveCapacity(Int(count))
                     for _ in 0..<Int(count) {
@@ -241,21 +287,20 @@ enum PTPDevicePropDescParser {
     }
 }
 
-/// Formatea los valores brutos PTP de la Nikon Z6 II para mostrarlos igual que en la cámara.
 enum PTPValueFormatter {
     static func format(property: NikonPTPProperty, rawValue: Int64) -> String {
         switch property {
-        case .exposureIndexISO:
+        case .exposureIndexISO, .movieISO:
             return "\(rawValue)"
 
-        case .fNumber:
+        case .fNumber, .movieFNumber:
             let f = Double(rawValue) / 100.0
             if f.truncatingRemainder(dividingBy: 1.0) == 0 {
                 return String(format: "f/%.0f", f)
             }
             return String(format: "f/%.1f", f)
 
-        case .shutterSpeed:
+        case .shutterSpeed, .movieShutterSpeed:
             let u32 = UInt32(truncatingIfNeeded: rawValue)
             if u32 == 0xFFFFFFFF { return "BULB" }
             if u32 == 0xFFFFFFFD { return "TIME" }
@@ -273,7 +318,7 @@ enum PTPValueFormatter {
             }
             return "1/\(Int(round(1.0 / seconds)))"
 
-        case .exposureBias:
+        case .exposureBias, .movieExposureBias:
             let ev = Double(rawValue) / 1000.0
             if abs(ev) < 0.05 { return "0.0" }
             return String(format: "%+.1f", ev)
@@ -358,8 +403,6 @@ struct NikonLiveViewHeader {
 }
 
 struct LiveViewFrameExtractor {
-    /// Extrae el JPEG y lee las dimensiones activas del sensor (bytes 16..19 big-endian)
-    /// para mapear con precisión los toques de enfoque táctil (`0x9205`).
     static func extractFrame(from rawPayload: Data) -> NikonLiveViewHeader? {
         let count = rawPayload.count
         guard count > 64 else { return nil }
@@ -374,7 +417,6 @@ struct LiveViewFrameExtractor {
                 sensorW = wBE
                 sensorH = hBE
             } else {
-                // Alternativa: offsets 0..3 (JPEG Whole Size en algunos firmwares Nikon)
                 let wAlt = (Int(rawPayload[0]) << 8) | Int(rawPayload[1])
                 let hAlt = (Int(rawPayload[2]) << 8) | Int(rawPayload[3])
                 if (1000...10000).contains(wAlt) && (600...8000).contains(hAlt) {

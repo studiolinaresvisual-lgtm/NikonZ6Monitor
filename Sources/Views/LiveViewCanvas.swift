@@ -4,7 +4,7 @@ import MetalKit
 import SwiftUI
 import simd
 
-/// Uniforms idénticos en layout (6 x SIMD4<Float>) a `MonitorUniforms` en `MonitorShaders.metal`.
+/// Uniforms idénticos en layout (8 x SIMD4<Float> = 128 bytes) a `MonitorUniforms` en `MonitorShaders.metal`.
 struct MonitorUniforms {
     var geometry: SIMD4<Float>
     var lutParams: SIMD4<Float>
@@ -12,10 +12,12 @@ struct MonitorUniforms {
     var peakingColor: SIMD4<Float>
     var exposureParams: SIMD4<Float>
     var miscParams: SIMD4<Float>
+    var colorGradeA: SIMD4<Float>
+    var colorGradeB: SIMD4<Float>
 }
 
-/// Lienzo acelerado por GPU (Metal) que procesa en tiempo real:
-/// 3D LUT (.cube), Focus Peaking, False Color, Zebras, Monocromo, Anamorphic De-squeeze, Zoom y Espejo.
+/// Lienzo acelerado por GPU (Metal) ultraligero: procesa LUT 3D, ajuste de color en vivo,
+/// Focus Peaking, False Color, Zebras, Monocromo, Anamórfico, Zoom y Espejo en un solo pase GPU.
 struct LiveViewCanvas: UIViewRepresentable {
     let image: CGImage?
     let activeLUT: CubeLUT?
@@ -25,10 +27,11 @@ struct LiveViewCanvas: UIViewRepresentable {
     let anamorphicRatio: AnamorphicRatio
     let zoomScale: CGFloat
 
-    // Herramientas Atomos Ninja
     let lutEnabled: Bool
     let lutIntensity: Double
     let lutSplitScreen: Bool
+    let colorGrade: LiveColorGrade
+
     let focusPeakingEnabled: Bool
     let peakingColor: PeakingColor
     let peakingSensitivity: Double
@@ -49,7 +52,6 @@ struct LiveViewCanvas: UIViewRepresentable {
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         view.backgroundColor = .black
-        // Dibujamos bajo demanda cuando llega un frame o cambia un ajuste (excepto con cebras animadas).
         view.isPaused = true
         view.enableSetNeedsDisplay = true
         view.preferredFramesPerSecond = 60
@@ -69,6 +71,7 @@ struct LiveViewCanvas: UIViewRepresentable {
             lutEnabled: lutEnabled,
             lutIntensity: lutIntensity,
             lutSplitScreen: lutSplitScreen,
+            colorGrade: colorGrade,
             focusPeakingEnabled: focusPeakingEnabled,
             peakingColor: peakingColor,
             peakingSensitivity: peakingSensitivity,
@@ -78,7 +81,6 @@ struct LiveViewCanvas: UIViewRepresentable {
             monochromeEnabled: monochromeEnabled
         )
 
-        // Si las cebras están activas y hay señal, animamos suavemente a 30 fps; si no, render bajo demanda (0% GPU en reposo).
         let shouldAnimate = zebrasEnabled && image != nil
         uiView.isPaused = !shouldAnimate
         uiView.enableSetNeedsDisplay = !shouldAnimate
@@ -105,7 +107,6 @@ final class MonitorMetalRenderer: NSObject, MTKViewDelegate {
     private var loadedLUTID: String?
     private var loadedLUTSize: Float = 2.0
 
-    // Estado de render actual
     private var fillMode: DisplayFillMode = .fill
     private var mirrorH = false
     private var mirrorV = false
@@ -115,6 +116,8 @@ final class MonitorMetalRenderer: NSObject, MTKViewDelegate {
     private var lutEnabled = false
     private var lutIntensity: Float = 1.0
     private var lutSplitScreen = false
+    private var colorGradeA = SIMD4<Float>(0, 1, 0, 0)
+    private var colorGradeB = SIMD4<Float>(0, 0, 1, 0)
 
     private var peakingEnabled = false
     private var peakingColor = SIMD4<Float>(1, 0.15, 0.15, 1)
@@ -155,7 +158,6 @@ final class MonitorMetalRenderer: NSObject, MTKViewDelegate {
         pipelineState = try? device.makeRenderPipelineState(descriptor: desc)
     }
 
-    /// LUT 3D identidad 2×2×2 para que el slot de textura 3D nunca sea nil en Metal.
     private func makeIdentityLUTTexture(device: MTLDevice) -> MTLTexture? {
         let identity = CubeLUT(
             id: "identity",
@@ -184,6 +186,7 @@ final class MonitorMetalRenderer: NSObject, MTKViewDelegate {
         lutEnabled: Bool,
         lutIntensity: Double,
         lutSplitScreen: Bool,
+        colorGrade: LiveColorGrade,
         focusPeakingEnabled: Bool,
         peakingColor: PeakingColor,
         peakingSensitivity: Double,
@@ -201,6 +204,8 @@ final class MonitorMetalRenderer: NSObject, MTKViewDelegate {
         self.lutEnabled = lutEnabled
         self.lutIntensity = Float(lutIntensity)
         self.lutSplitScreen = lutSplitScreen
+        self.colorGradeA = colorGrade.simdA
+        self.colorGradeB = colorGrade.simdB
 
         self.peakingEnabled = focusPeakingEnabled
         self.peakingColor = peakingColor.simdColor
@@ -211,7 +216,6 @@ final class MonitorMetalRenderer: NSObject, MTKViewDelegate {
         self.zebraThreshold = Float(zebraThreshold)
         self.monochromeEnabled = monochromeEnabled
 
-        // Subir nueva textura 2D solo cuando cambia el CGImage
         if let image {
             let objID = ObjectIdentifier(image)
             if objID != lastCGImageID {
@@ -231,7 +235,6 @@ final class MonitorMetalRenderer: NSObject, MTKViewDelegate {
             videoTexture = nil
         }
 
-        // Subir nueva textura 3D solo cuando cambia el LUT seleccionado
         if let activeLUT, let device {
             if loadedLUTID != activeLUT.id {
                 if let tex = CubeLUTParser.makeMetalTexture(from: activeLUT, device: device) {
@@ -282,7 +285,6 @@ final class MonitorMetalRenderer: NSObject, MTKViewDelegate {
             }
 
             let mirrorBits = Float((mirrorH ? 1 : 0) | (mirrorV ? 2 : 0))
-            // Sensibilidad alta (0.9) -> umbral Sobel bajo (0.12); sensibilidad baja (0.1) -> umbral alto (0.75)
             let peakingThreshold = max(0.10, 0.82 - peakingSensitivity * 0.72)
 
             let effectiveLUTEnabled: Float = (lutEnabled && lutTexture != nil) ? 1.0 : 0.0
@@ -294,7 +296,9 @@ final class MonitorMetalRenderer: NSObject, MTKViewDelegate {
                 peakingParams: SIMD4<Float>(peakingEnabled ? 1.0 : 0.0, peakingThreshold, 1.0 / Float(videoTexture.width), 1.0 / Float(videoTexture.height)),
                 peakingColor: peakingColor,
                 exposureParams: SIMD4<Float>(falseColorEnabled ? 1.0 : 0.0, zebrasEnabled ? 1.0 : 0.0, zebraThreshold, monochromeEnabled ? 1.0 : 0.0),
-                miscParams: SIMD4<Float>(Float(CFAbsoluteTimeGetCurrent() - startTime), 0, 0, 0)
+                miscParams: SIMD4<Float>(Float(CFAbsoluteTimeGetCurrent() - startTime), 0, 0, 0),
+                colorGradeA: colorGradeA,
+                colorGradeB: colorGradeB
             )
 
             encoder.setRenderPipelineState(pipelineState)

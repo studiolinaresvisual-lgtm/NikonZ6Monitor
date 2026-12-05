@@ -1,8 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Panel completo de ajustes estilo Atomos Ninja:
-/// 3D LUT (.cube + presets), Focus Peaking, False Color, Zebras, Scopes, Anamórfico, Guías y Logs USB.
+/// Panel completo de ajustes de MonitorFlow:
+/// Catálogo LUTs Cinema 2026 + .cube, herramientas Atomos, Óptica, Guías y Diagnóstico USB.
 struct SettingsSheetView: View {
     @ObservedObject var settings: MonitorSettings
     @ObservedObject var camera: NikonUSBCameraManager
@@ -22,13 +22,13 @@ struct SettingsSheetView: View {
     var body: some View {
         NavigationStack {
             Form {
-                // MARK: - 3D LUT (.cube + presets)
-                Section("3D LUT en Tiempo Real (.cube)") {
+                // MARK: - 3D LUTs Cinematográficos 2026 + Importar .cube
+                Section("3D LUTs Cinematográficos 2026 (.cube)") {
                     Toggle("Activar LUT", isOn: $settings.lutEnabled)
 
-                    Picker("LUT seleccionado", selection: $settings.selectedLUTID) {
+                    Picker("Look / LUT", selection: $settings.selectedLUTID) {
                         ForEach(lutLibrary.allLUTs) { lut in
-                            Text(lut.isCustom ? "📁 \(lut.name)" : lut.name)
+                            Text(lut.isCustom ? "★ \(lut.name)" : lut.name)
                                 .tag(lut.id)
                         }
                     }
@@ -41,6 +41,12 @@ struct SettingsSheetView: View {
                     }
 
                     Toggle("Pantalla dividida (Antes / Después)", isOn: $settings.lutSplitScreen)
+
+                    if !settings.colorGrade.isDefault {
+                        Button("Restablecer ajuste de color en vivo", role: .destructive) {
+                            settings.colorGrade.reset()
+                        }
+                    }
 
                     Button {
                         showCubeImporter = true
@@ -76,9 +82,9 @@ struct SettingsSheetView: View {
                     }
                 }
 
-                // MARK: - Herramientas Atomos Ninja (Enfoque y Exposición)
-                Section("Herramientas Atomos (Enfoque y Exposición)") {
-                    Toggle("Focus Peaking (Ayuda de enfoque)", isOn: $settings.focusPeakingEnabled)
+                // MARK: - Herramientas de Enfoque y Exposición
+                Section("Herramientas de Monitor (Atomos)") {
+                    Toggle("Focus Peaking", isOn: $settings.focusPeakingEnabled)
                     if settings.focusPeakingEnabled {
                         Picker("Color de Peaking", selection: $settings.peakingColor) {
                             ForEach(PeakingColor.allCases) { color in
@@ -93,7 +99,7 @@ struct SettingsSheetView: View {
                         }
                     }
 
-                    Toggle("False Color (Exposición IRE)", isOn: $settings.falseColorEnabled)
+                    Toggle("False Color (IRE)", isOn: $settings.falseColorEnabled)
 
                     Toggle("Zebras (Sobreexposición)", isOn: $settings.zebrasEnabled)
                     if settings.zebrasEnabled {
@@ -154,8 +160,8 @@ struct SettingsSheetView: View {
                     }
                 }
 
-                // MARK: - Nikon Z6 II USB (PTP)
-                Section("Nikon Z6 II — Flujo USB (PTP)") {
+                // MARK: - Cámara USB (PTP)
+                Section("Cámara USB (PTP)") {
                     Picker("Calidad Live View (0xD1AC)", selection: $settings.liveViewQuality) {
                         ForEach(LiveViewQuality.allCases) { quality in
                             Text(quality.label).tag(quality)
@@ -163,6 +169,10 @@ struct SettingsSheetView: View {
                     }
                     .onChange(of: settings.liveViewQuality) { newValue in
                         camera.updateLiveViewQuality(newValue)
+                    }
+
+                    Button("Refrescar controles de cámara") {
+                        camera.refreshCameraProperties()
                     }
 
                     Button("Reiniciar búsqueda USB") {
@@ -195,7 +205,7 @@ struct SettingsSheetView: View {
                     }
                 }
             }
-            .navigationTitle("Monitor Atomos / Z6 II")
+            .navigationTitle("MonitorFlow")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

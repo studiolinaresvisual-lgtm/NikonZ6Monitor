@@ -7,7 +7,6 @@ struct CubeLUT: Identifiable, Equatable {
     let id: String
     let name: String
     let size: Int
-    /// Datos en formato RGBA Float32 (4 floats por voxel: R, G, B, 1.0).
     let rgbaData: [Float]
     let isCustom: Bool
     let fileURL: URL?
@@ -34,11 +33,10 @@ enum CubeLUTError: LocalizedError {
     }
 }
 
-/// Parser de archivos `.cube` estándar (DaVinci Resolve, Nikon N-Log, Premiere, etc.)
-/// y generador de presets cinematográficos integrados.
+/// Parser de archivos `.cube` estándar + catálogo cinematográfico 2026 calibrado para Nikon Z6 II
+/// (Sony FX3, ARRI Alexa, RED IPP2, Blackmagic Gen5, N-Log y Kodak 2383) + exportador `.cube`.
 enum CubeLUTParser {
 
-    /// Parsea un archivo `.cube` desde disco.
     static func parse(url: URL, customID: String? = nil) throws -> CubeLUT {
         let rawText = try String(contentsOf: url, encoding: .utf8)
         let defaultName = url.deletingPathExtension().lastPathComponent
@@ -104,7 +102,6 @@ enum CubeLUTParser {
                 return
             }
 
-            // Ignorar otras cabeceras (ej. LUT_1D_SIZE o palabras clave)
             if let firstChar = line.first, !(firstChar.isNumber || firstChar == "-" || firstChar == ".") {
                 return
             }
@@ -146,7 +143,6 @@ enum CubeLUTParser {
         )
     }
 
-    /// Crea una `MTLTexture` 3D (`.rgba16Float` para filtrado trilineal por hardware en todos los iPhones).
     static func makeMetalTexture(from lut: CubeLUT, device: MTLDevice) -> MTLTexture? {
         let descriptor = MTLTextureDescriptor()
         descriptor.textureType = .type3D
@@ -159,7 +155,6 @@ enum CubeLUTParser {
 
         guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
 
-        // Convertir Float32 -> Float16 (IEEE 754 half-precision) para compatibilidad total con sampler linear en Metal iOS
         var halfData = [UInt16](repeating: 0, count: lut.rgbaData.count)
         for i in 0..<lut.rgbaData.count {
             halfData[i] = floatToHalf(lut.rgbaData[i])
@@ -183,42 +178,189 @@ enum CubeLUTParser {
         return texture
     }
 
-    // MARK: - Presets integrados (listos sin importar ningún archivo)
+    // MARK: - Catálogo Cinematográfico 2026 calibrado para Nikon Z6 II
 
     static func builtInPresets() -> [CubeLUT] {
         [
-            makeProceduralLUT(id: "preset:nlog709", name: "N-Log → Rec.709", size: 17) { rgb in
-                // Curva S de contraste + expansión de saturación pensada para perfiles planos / N-Log
-                let lifted = clamp3((rgb - SIMD3<Float>(repeating: 0.08)) / 0.86)
-                let contrasted = sCurve(lifted, strength: 0.55)
-                let graded = adjustSaturation(contrasted, factor: 1.32)
-                return clamp3(graded)
-            },
-            makeProceduralLUT(id: "preset:kodak2383", name: "Cine Film 2383", size: 17) { rgb in
-                let contrasted = sCurve(rgb, strength: 0.45)
-                let warmHighlights = SIMD3<Float>(
-                    contrasted.x * 1.04 + 0.01,
-                    contrasted.y * 1.00,
-                    contrasted.z * 0.92 + 0.02
+            // 1. Sony FX3 — S-Cinetone (tonos de piel cremosos, luces suaves, verdes/azules limpios)
+            makeProceduralLUT(id: "preset:fx3_scinetone", name: "Sony FX3 · S-Cinetone", size: 17) { rgb in
+                var c = rollOffHighlights(rgb, knee: 0.72, amount: 0.22)
+                c = sCurve(c, strength: 0.36)
+                let luma = dot(c, SIMD3<Float>(0.2126, 0.7152, 0.0722))
+                // Suave calidez orgánica en tonos medios (piel) + sombras neutras ligeramente limpias
+                let midWeight = max(0, 1.0 - abs(luma - 0.52) * 2.4)
+                c += SIMD3<Float>(0.022, 0.008, -0.015) * midWeight
+                // Desplazamiento sutil tipo ciencia de color Sony Cinema Line
+                c = SIMD3<Float>(
+                    c.x * 1.02 + c.y * 0.01 - c.z * 0.01,
+                    c.y * 1.00 + c.z * 0.012,
+                    c.z * 0.99 + c.y * 0.015
                 )
-                return clamp3(adjustSaturation(warmHighlights, factor: 1.12))
+                return clamp3(adjustSaturation(c, factor: 1.08))
             },
-            makeProceduralLUT(id: "preset:tealOrange", name: "Teal & Orange", size: 17) { rgb in
-                let luma = dot(rgb, SIMD3<Float>(0.2126, 0.7152, 0.0722))
-                let shadowWeight = clamp(1.0 - luma * 1.6, 0, 1)
-                let highlightWeight = clamp((luma - 0.35) * 1.5, 0, 1)
-                var c = sCurve(rgb, strength: 0.35)
-                // Sombras frías (teal) + luces cálidas (naranja/piel)
-                c += SIMD3<Float>(-0.06, 0.03, 0.08) * shadowWeight
-                c += SIMD3<Float>(0.09, 0.02, -0.07) * highlightWeight
+
+            // 2. Sony FX3 — Cine S-Log3 Look (contraste comercial moderno, sombras teal sutiles)
+            makeProceduralLUT(id: "preset:fx3_cine2026", name: "Sony FX3 · Cine 2026", size: 17) { rgb in
+                let expanded = clamp3((rgb - SIMD3<Float>(repeating: 0.04)) / 0.92)
+                var c = sCurve(expanded, strength: 0.50)
+                let luma = dot(c, SIMD3<Float>(0.2126, 0.7152, 0.0722))
+                let shadowW = clamp(1.0 - luma * 1.9, 0, 1)
+                let hiW = clamp((luma - 0.45) * 1.6, 0, 1)
+                c += SIMD3<Float>(-0.025, 0.010, 0.032) * shadowW
+                c += SIMD3<Float>(0.028, 0.010, -0.020) * hiW
+                return clamp3(adjustSaturation(c, factor: 1.15))
+            },
+
+            // 3. ARRI Alexa — Reveal Rec.709 (compresión fílmica de luces + piel natural tipo Alexa 35)
+            makeProceduralLUT(id: "preset:arri_reveal", name: "ARRI Alexa · Reveal 709", size: 17) { rgb in
+                // Suavizado orgánico de altas luces y pie de sombras tipo ARRI LogC4 → Reveal
+                var c = rollOffHighlights(rgb, knee: 0.68, amount: 0.30)
+                c = liftShadowToe(c, amount: 0.025)
+                c = sCurve(c, strength: 0.44)
+                // Matriz de color inspirada en ARRI: rojos cálidos profundos, verdes naturales suaves
+                c = SIMD3<Float>(
+                    c.x * 1.03 + c.y * 0.015 - c.z * 0.02,
+                    c.x * 0.01 + c.y * 0.99 + c.z * 0.01,
+                    -c.x * 0.01 + c.y * 0.02 + c.z * 0.98
+                )
+                return clamp3(adjustSaturation(c, factor: 1.06))
+            },
+
+            // 4. ARRI Alexa — Warm Cinema (luces doradas de cine, sombras densas limpias)
+            makeProceduralLUT(id: "preset:arri_warm", name: "ARRI Alexa · Warm Cinema", size: 17) { rgb in
+                var c = rollOffHighlights(rgb, knee: 0.66, amount: 0.28)
+                c = sCurve(c, strength: 0.52)
+                let luma = dot(c, SIMD3<Float>(0.2126, 0.7152, 0.0722))
+                let hiW = clamp((luma - 0.35) * 1.4, 0, 1)
+                let shW = clamp(1.0 - luma * 2.2, 0, 1)
+                c += SIMD3<Float>(0.048, 0.022, -0.032) * hiW
+                c += SIMD3<Float>(-0.012, 0.002, 0.018) * shW
+                return clamp3(adjustSaturation(c, factor: 1.10))
+            },
+
+            // 5. RED V-Raptor — IPP2 Cinema (contraste contundente, negros limpios, color rico)
+            makeProceduralLUT(id: "preset:red_ipp2", name: "RED V-Raptor · IPP2 Cine", size: 17) { rgb in
+                var c = sCurve(rgb, strength: 0.60)
+                c = rollOffHighlights(c, knee: 0.75, amount: 0.24)
+                // Micro-empuje en rojos y azules profundos estilo IPP2 Medium Contrast / Soft Roll-Off
+                c = SIMD3<Float>(
+                    c.x * 1.05 - c.y * 0.015,
+                    c.y * 0.985 + c.z * 0.01,
+                    c.z * 1.03 - c.x * 0.015
+                )
                 return clamp3(adjustSaturation(c, factor: 1.18))
             },
-            makeProceduralLUT(id: "preset:bwCine", name: "B&N Alto Contraste", size: 17) { rgb in
+
+            // 6. Blackmagic — Gen5 Film (documental / cine moderno, roll-off sedoso y sombras frías sutiles)
+            makeProceduralLUT(id: "preset:bmd_gen5", name: "Blackmagic · Gen5 Film", size: 17) { rgb in
+                var c = liftShadowToe(rgb, amount: 0.03)
+                c = rollOffHighlights(c, knee: 0.65, amount: 0.32)
+                c = sCurve(c, strength: 0.42)
+                let luma = dot(c, SIMD3<Float>(0.2126, 0.7152, 0.0722))
+                let shW = clamp(1.0 - luma * 1.8, 0, 1)
+                c += SIMD3<Float>(-0.022, 0.012, 0.026) * shW
+                return clamp3(adjustSaturation(c, factor: 1.09))
+            },
+
+            // 7. Nikon N-Log → Rec.709 (conversión neutra limpia)
+            makeProceduralLUT(id: "preset:nlog709", name: "Nikon · N-Log → Rec.709", size: 17) { rgb in
+                let lifted = clamp3((rgb - SIMD3<Float>(repeating: 0.07)) / 0.87)
+                let contrasted = sCurve(lifted, strength: 0.52)
+                return clamp3(adjustSaturation(contrasted, factor: 1.28))
+            },
+
+            // 8. Kodak 2383 — Theatrical Print Film
+            makeProceduralLUT(id: "preset:kodak2383", name: "Kodak 2383 · Print Film", size: 17) { rgb in
+                let contrasted = sCurve(rgb, strength: 0.56)
+                let luma = dot(contrasted, SIMD3<Float>(0.2126, 0.7152, 0.0722))
+                let shW = clamp(1.0 - luma * 1.7, 0, 1)
+                let hiW = clamp((luma - 0.40) * 1.5, 0, 1)
+                var c = contrasted
+                c += SIMD3<Float>(-0.038, 0.014, 0.044) * shW
+                c += SIMD3<Float>(0.052, 0.018, -0.048) * hiW
+                return clamp3(adjustSaturation(c, factor: 1.14))
+            },
+
+            // 9. Noir B&N — Cine
+            makeProceduralLUT(id: "preset:bwCine", name: "Noir B&N · Cine", size: 17) { rgb in
                 let luma = dot(rgb, SIMD3<Float>(0.26, 0.65, 0.09))
-                let v = sCurveScalar(luma, strength: 0.65)
+                let v = sCurveScalar(luma, strength: 0.68)
                 return SIMD3<Float>(v, v, v)
             }
         ]
+    }
+
+    /// Evalúa un `LiveColorGrade` en CPU con la misma matemática que `MonitorShaders.metal`
+    /// para hornear (exportar) el look actual del usuario a un archivo `.cube` real.
+    static func applyLiveGradeCPU(_ input: SIMD3<Float>, grade: LiveColorGrade) -> SIMD3<Float> {
+        var c = input
+        // Exposición
+        let expMul = powf(2.0, Float(grade.exposure))
+        c *= expMul
+
+        // Temperatura
+        let temp = Float(grade.temperature) * 0.14
+        c += SIMD3<Float>(temp, temp * 0.15, -temp)
+
+        // Sombras y Altas Luces
+        let luma = dot(clamp3(c), SIMD3<Float>(0.2126, 0.7152, 0.0722))
+        let shadowMask = powf(1.0 - luma, 2.0)
+        let highlightMask = powf(luma, 2.0)
+        c += SIMD3<Float>(repeating: Float(grade.shadows) * 0.25 * shadowMask)
+        c += SIMD3<Float>(repeating: Float(grade.highlights) * 0.25 * highlightMask)
+
+        // Blancos y Negros
+        let blackPt = Float(-grade.blacks) * 0.15
+        let whitePt = 1.0 - Float(grade.whites) * 0.15
+        let denom = max(whitePt - blackPt, 0.1)
+        c = (c - SIMD3<Float>(repeating: blackPt)) / denom
+
+        // Contraste en torno al gris medio 0.5
+        c = (c - SIMD3<Float>(repeating: 0.5)) * Float(grade.contrast) + SIMD3<Float>(repeating: 0.5)
+
+        // Saturación
+        c = adjustSaturation(clamp3(c), factor: Float(grade.saturation))
+        return clamp3(c)
+    }
+
+    /// Genera texto `.cube` 17×17×17 combinando el LUT base (si está activo) + los ajustes en vivo.
+    static func exportCubeText(title: String, baseLUT: CubeLUT?, applyBase: Bool, intensity: Double, grade: LiveColorGrade) -> String {
+        let size = 17
+        let denom = Float(size - 1)
+        var lines: [String] = [
+            "# Generado por MonitorFlow",
+            "TITLE \"\(title)\"",
+            "LUT_3D_SIZE \(size)",
+            "DOMAIN_MIN 0.0 0.0 0.0",
+            "DOMAIN_MAX 1.0 1.0 1.0"
+        ]
+        lines.reserveCapacity(size * size * size + 6)
+
+        for b in 0..<size {
+            for g in 0..<size {
+                for r in 0..<size {
+                    var c = SIMD3<Float>(Float(r) / denom, Float(g) / denom, Float(b) / denom)
+                    if applyBase, let lut = baseLUT {
+                        let sampled = sampleLUTCPU(lut, rgb: c)
+                        let t = Float(min(max(intensity, 0), 1))
+                        c = c * (1.0 - t) + sampled * t
+                    }
+                    c = applyLiveGradeCPU(c, grade: grade)
+                    lines.append(String(format: "%.5f %.5f %.5f", c.x, c.y, c.z))
+                }
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func sampleLUTCPU(_ lut: CubeLUT, rgb: SIMD3<Float>) -> SIMD3<Float> {
+        let maxIdx = Float(lut.size - 1)
+        let ri = Int(round(clamp(rgb.x, 0, 1) * maxIdx))
+        let gi = Int(round(clamp(rgb.y, 0, 1) * maxIdx))
+        let bi = Int(round(clamp(rgb.z, 0, 1) * maxIdx))
+        let idx = ((bi * lut.size + gi) * lut.size + ri) * 4
+        guard idx + 2 < lut.rgbaData.count else { return rgb }
+        return SIMD3<Float>(lut.rgbaData[idx], lut.rgbaData[idx + 1], lut.rgbaData[idx + 2])
     }
 
     private static func makeProceduralLUT(
@@ -231,7 +373,6 @@ enum CubeLUTParser {
         data.reserveCapacity(size * size * size * 4)
         let denom = Float(size - 1)
 
-        // Orden estándar .cube: R cambia más rápido, luego G, luego B
         for b in 0..<size {
             for g in 0..<size {
                 for r in 0..<size {
@@ -248,7 +389,7 @@ enum CubeLUTParser {
         return CubeLUT(id: id, name: name, size: size, rgbaData: data, isCustom: false, fileURL: nil)
     }
 
-    // MARK: - Helpers matemáticos
+    // MARK: - Helpers de Ciencia de Color
 
     private static func clamp(_ v: Float, _ lo: Float, _ hi: Float) -> Float {
         min(max(v, lo), hi)
@@ -272,18 +413,31 @@ enum CubeLUTParser {
         )
     }
 
+    private static func rollOffHighlights(_ v: SIMD3<Float>, knee: Float, amount: Float) -> SIMD3<Float> {
+        func compress(_ x: Float) -> Float {
+            guard x > knee else { return x }
+            let over = (x - knee) / max(1.0 - knee, 0.001)
+            let soft = over / (1.0 + over * amount * 2.5)
+            return knee + soft * (1.0 - knee)
+        }
+        return SIMD3<Float>(compress(v.x), compress(v.y), compress(v.z))
+    }
+
+    private static func liftShadowToe(_ v: SIMD3<Float>, amount: Float) -> SIMD3<Float> {
+        v * (1.0 - amount) + SIMD3<Float>(repeating: amount)
+    }
+
     private static func adjustSaturation(_ rgb: SIMD3<Float>, factor: Float) -> SIMD3<Float> {
         let luma = dot(rgb, SIMD3<Float>(0.2126, 0.7152, 0.0722))
         let gray = SIMD3<Float>(repeating: luma)
         return gray + (rgb - gray) * factor
     }
 
-    /// Conversión IEEE-754 Float32 → Float16 sin depender de Float16 en arquitecturas antiguas.
     private static func floatToHalf(_ value: Float) -> UInt16 {
         let bits = value.bitPattern
         let sign = UInt16((bits >> 16) & 0x8000)
-        var exp = Int((bits >> 23) & 0xFF) - 127 + 15
-        var frac = (bits >> 13) & 0x03FF
+        let exp = Int((bits >> 23) & 0xFF) - 127 + 15
+        let frac = (bits >> 13) & 0x03FF
 
         if exp <= 0 {
             if exp < -10 { return sign }
@@ -297,7 +451,7 @@ enum CubeLUTParser {
     }
 }
 
-/// Biblioteca persistente de LUTs (presets integrados + archivos `.cube` importados por el usuario).
+/// Biblioteca persistente de LUTs (catálogo Cinema 2026 + `.cube` importados o guardados en vivo).
 @MainActor
 final class LUTLibrary: ObservableObject {
     @Published private(set) var presets: [CubeLUT] = []
@@ -339,7 +493,6 @@ final class LUTLibrary: ObservableObject {
         customLUTs = loaded
     }
 
-    /// Importa un archivo `.cube` seleccionado por el usuario desde Archivos / iCloud Drive.
     func importCubeFile(from sourceURL: URL) -> CubeLUT? {
         lastImportError = nil
         let accessed = sourceURL.startAccessingSecurityScopedResource()
@@ -348,15 +501,42 @@ final class LUTLibrary: ObservableObject {
         }
 
         do {
-            // Validar antes de copiar
             _ = try CubeLUTParser.parse(url: sourceURL)
-
             let destURL = customDirectory.appendingPathComponent(sourceURL.lastPathComponent)
             if FileManager.default.fileExists(atPath: destURL.path) {
                 try FileManager.default.removeItem(at: destURL)
             }
             try FileManager.default.copyItem(at: sourceURL, to: destURL)
+            reloadCustomLUTs()
+            return customLUTs.first(where: { $0.fileURL == destURL })
+        } catch {
+            lastImportError = error.localizedDescription
+            return nil
+        }
+    }
 
+    /// Guarda el ajuste de LUT + controles en vivo como un archivo `.cube` real en el iPhone.
+    func saveCustomLookAsCube(
+        name: String,
+        baseLUT: CubeLUT?,
+        applyBase: Bool,
+        intensity: Double,
+        grade: LiveColorGrade
+    ) -> CubeLUT? {
+        let safeTitle = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Mi Look" : name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeFile = safeTitle
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        let destURL = customDirectory.appendingPathComponent("\(safeFile).cube")
+        let cubeText = CubeLUTParser.exportCubeText(
+            title: safeTitle,
+            baseLUT: baseLUT,
+            applyBase: applyBase,
+            intensity: intensity,
+            grade: grade
+        )
+        do {
+            try cubeText.write(to: destURL, atomically: true, encoding: .utf8)
             reloadCustomLUTs()
             return customLUTs.first(where: { $0.fileURL == destURL })
         } catch {
