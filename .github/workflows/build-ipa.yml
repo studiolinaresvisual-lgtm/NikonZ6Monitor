@@ -1,0 +1,55 @@
+name: Compilar IPA para iPhone (Sin Firma)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Descargar código fuente
+        uses: actions/checkout@v4
+
+      - name: Instalar XcodeGen
+        run: brew install xcodegen
+
+      - name: Generar proyecto de Xcode (.xcodeproj)
+        run: xcodegen generate
+
+      - name: Verificar versión de Xcode
+        run: xcodebuild -version
+
+      - name: Compilar aplicación iOS sin firma
+        run: |
+          xcodebuild build \
+            -project "NikonZ6Monitor.xcodeproj" \
+            -scheme "NikonZ6Monitor" \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Empaquetar archivo .ipa
+        run: |
+          APP_PATH=$(find build/DerivedData -name "NikonZ6Monitor.app" -type d | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: No se encontró NikonZ6Monitor.app"
+            exit 1
+          fi
+          echo "Empaquetando: $APP_PATH"
+          mkdir -p Payload
+          cp -r "$APP_PATH" Payload/
+          zip -r NikonZ6Monitor-unsigned.ipa Payload
+          rm -rf Payload
+
+      - name: Subir .ipa como artefacto descargable
+        uses: actions/upload-artifact@v4
+        with:
+          name: NikonZ6Monitor-unsigned-ipa
+          path: NikonZ6Monitor-unsigned.ipa
+          retention-days: 30
