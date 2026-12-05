@@ -1,4 +1,5 @@
 import SwiftUI
+import simd
 
 /// Modo de ajuste de imagen en pantalla completa.
 enum DisplayFillMode: String, CaseIterable, Identifiable {
@@ -18,7 +19,6 @@ enum AspectGuide: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    /// Ancho / Alto del marco guía.
     var aspectRatio: CGFloat? {
         switch self {
         case .none: return nil
@@ -45,37 +45,112 @@ enum LiveViewQuality: UInt8, CaseIterable, Identifiable {
     }
 }
 
-/// Configuración visual y de rendimiento editable desde la app o desde el código.
-/// Puedes cambiar los valores por defecto aquí mismo para personalizar tu monitor.
+/// Color de resaltado para Focus Peaking (estilo Atomos Ninja).
+enum PeakingColor: String, CaseIterable, Identifiable {
+    case red = "Rojo"
+    case green = "Verde"
+    case yellow = "Amarillo"
+    case cyan = "Cian"
+    case white = "Blanco"
+
+    var id: String { rawValue }
+
+    var simdColor: SIMD4<Float> {
+        switch self {
+        case .red: return SIMD4<Float>(1.0, 0.15, 0.15, 1.0)
+        case .green: return SIMD4<Float>(0.15, 1.0, 0.30, 1.0)
+        case .yellow: return SIMD4<Float>(1.0, 0.90, 0.10, 1.0)
+        case .cyan: return SIMD4<Float>(0.10, 0.92, 1.0, 1.0)
+        case .white: return SIMD4<Float>(1.0, 1.0, 1.0, 1.0)
+        }
+    }
+}
+
+/// Descompresión anamórfica (Anamorphic De-squeeze).
+enum AnamorphicRatio: Double, CaseIterable, Identifiable {
+    case none = 1.0
+    case x133 = 1.33
+    case x150 = 1.50
+    case x180 = 1.80
+    case x200 = 2.00
+
+    var id: Double { rawValue }
+
+    var label: String {
+        switch self {
+        case .none: return "1.0x (Normal)"
+        case .x133: return "1.33x"
+        case .x150: return "1.5x"
+        case .x180: return "1.8x"
+        case .x200: return "2.0x"
+        }
+    }
+}
+
+/// Modos de monitorización técnica (Scopes estilo Atomos Ninja).
+enum ScopeMode: String, CaseIterable, Identifiable {
+    case off = "Desactivado"
+    case lumaWaveform = "Waveform (Luma)"
+    case rgbParade = "RGB Parade"
+    case histogram = "Histograma"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .off: return "OFF"
+        case .lumaWaveform: return "WFM"
+        case .rgbParade: return "RGB"
+        case .histogram: return "HIST"
+        }
+    }
+
+    func next() -> ScopeMode {
+        let all = ScopeMode.allCases
+        guard let idx = all.firstIndex(of: self) else { return .off }
+        return all[(idx + 1) % all.count]
+    }
+}
+
+/// Configuración visual y herramientas estilo Atomos Ninja.
 @MainActor
 final class MonitorSettings: ObservableObject {
-    /// Ajustar (muestra el 100% del sensor) o Llenar (ocupa toda la pantalla sin bordes negros).
+    // MARK: - Encuadre y Pantalla Completa
     @Published var fillMode: DisplayFillMode = .fill
-
-    /// Volteo horizontal (útil cuando usas el iPhone para grabarte a ti mismo).
     @Published var mirrorHorizontal: Bool = false
-
-    /// Volteo vertical (útil si montas el iPhone invertido en un rig).
     @Published var mirrorVertical: Bool = false
+    @Published var anamorphicRatio: AnamorphicRatio = .none
+    @Published var zoomScale: CGFloat = 1.0
 
-    /// Mostrar cuadrícula de regla de tercios.
+    // MARK: - Guías y Telemetría
     @Published var showRuleOfThirds: Bool = true
-
-    /// Mostrar cruz en el centro del encuadre.
     @Published var showCenterCrosshair: Bool = false
-
-    /// Marco de aspecto cinematográfico / vertical.
     @Published var aspectGuide: AspectGuide = .none
-
-    /// Opacidad de las bandas negras fuera del marco de aspecto (0.0 a 0.9).
     @Published var guideMaskOpacity: Double = 0.6
-
-    /// Mostrar barra compacta con FPS, resolución y latencia en una esquina.
     @Published var showTelemetry: Bool = true
 
-    /// Calidad objetivo de Live View PTP (0xD1AC).
-    @Published var liveViewQuality: LiveViewQuality = .high
+    // MARK: - 3D LUT en Tiempo Real (.cube y presets)
+    @Published var lutEnabled: Bool = false
+    @Published var selectedLUTID: String = "preset:nlog709"
+    @Published var lutIntensity: Double = 1.0
+    @Published var lutSplitScreen: Bool = false
 
-    /// Nivel de zoom digital local para revisar el enfoque (1.0x a 4.0x).
-    @Published var zoomScale: CGFloat = 1.0
+    // MARK: - Herramientas de Exposición y Enfoque (Atomos Ninja)
+    @Published var focusPeakingEnabled: Bool = false
+    @Published var peakingColor: PeakingColor = .red
+    /// Sensibilidad de 0.1 (solo bordes muy nítidos) a 0.9 (muy sensible).
+    @Published var peakingSensitivity: Double = 0.55
+
+    @Published var falseColorEnabled: Bool = false
+    @Published var zebrasEnabled: Bool = false
+    /// Umbral de cebras IRE (0.70 = piel / 70%, 0.95 = altas luces / 95%).
+    @Published var zebraThreshold: Double = 0.90
+
+    @Published var monochromeEnabled: Bool = false
+
+    // MARK: - Scopes (Waveform / RGB Parade / Histograma)
+    @Published var scopeMode: ScopeMode = .off
+
+    // MARK: - Nikon PTP
+    @Published var liveViewQuality: LiveViewQuality = .high
 }
