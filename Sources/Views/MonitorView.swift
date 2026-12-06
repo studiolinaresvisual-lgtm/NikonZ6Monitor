@@ -179,6 +179,9 @@ struct MonitorView: View {
     private var hiddenHUDMiniOverlay: some View {
         VStack {
             HStack(spacing: 8) {
+                if camera.isRecordingMovie {
+                    recIndicatorBadge
+                }
                 if settings.showTelemetry {
                     telemetryBadge
                 }
@@ -228,6 +231,10 @@ struct MonitorView: View {
             // Barra superior
             HStack(spacing: 8) {
                 statusPill
+
+                if camera.isRecordingMovie {
+                    recIndicatorBadge
+                }
 
                 if settings.showTelemetry {
                     telemetryBadge
@@ -295,6 +302,16 @@ struct MonitorView: View {
             .foregroundStyle(.white)
             .padding(.horizontal, 12)
             .padding(.top, 8)
+
+            if let banner = camera.statusBannerMessage {
+                Text(banner)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.red.opacity(0.85), in: Capsule())
+                    .transition(.opacity)
+            }
 
             Spacer()
 
@@ -366,6 +383,37 @@ struct MonitorView: View {
                 ) {
                     settings.mirrorHorizontal.toggle()
                 }
+
+                Divider()
+                    .frame(height: 24)
+                    .overlay(Color.white.opacity(0.25))
+                    .padding(.horizontal, 2)
+
+                // 8. Único control remoto: REC / STOP directo a la tarjeta (0x920A / 0x920B)
+                Button {
+                    camera.toggleMovieRecording()
+                } label: {
+                    HStack(spacing: 5) {
+                        if camera.isRecordingMovie {
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(Color.white)
+                                .frame(width: 9, height: 9)
+                        } else {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 10, height: 10)
+                        }
+                        Text(camera.isRecordingMovie ? "STOP" : "REC")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 34)
+                    .background(
+                        camera.isRecordingMovie ? Color.red.opacity(0.90) : Color.white.opacity(0.16),
+                        in: Capsule()
+                    )
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
@@ -408,6 +456,22 @@ struct MonitorView: View {
         .padding(.horizontal, 11)
         .padding(.vertical, 6)
         .background(.ultraThinMaterial, in: Capsule())
+    }
+
+    private var recIndicatorBadge: some View {
+        let mins = camera.recordingElapsedSeconds / 60
+        let secs = camera.recordingElapsedSeconds % 60
+        return HStack(spacing: 5) {
+            Circle()
+                .fill(Color.white)
+                .frame(width: 7, height: 7)
+            Text(String(format: "REC %02d:%02d", mins, secs))
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(Color.red.opacity(0.88), in: Capsule())
     }
 
     private var telemetryBadge: some View {

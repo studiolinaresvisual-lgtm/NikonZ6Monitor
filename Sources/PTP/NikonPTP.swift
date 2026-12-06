@@ -38,7 +38,8 @@ enum NikonPTPProperty: UInt32, CaseIterable, Identifiable {
     case movieISO = 0xD1AA
     case movieExposureBias = 0xD1AB
 
-    // Estado y tamaño Live View
+    // Estado, almacenamiento y tamaño Live View
+    case recordingMedia = 0xD10B         // 0 = Tarjeta (Card), 1 = SDRAM, 2 = Tarjeta + SDRAM
     case liveViewStatus = 0xD1A2
     case liveViewSelector = 0xD1A6       // 0 = Foto, 1 = Video
     case liveViewImageSize = 0xD1AC      // 1 = VGA, 2 = XGA (~1024x680)
@@ -55,6 +56,7 @@ enum NikonPTPProperty: UInt32, CaseIterable, Identifiable {
         case .liveViewImageSize: return "LV"
         case .liveViewStatus: return "LVS"
         case .liveViewSelector: return "MODO"
+        case .recordingMedia: return "MEDIA"
         }
     }
 }

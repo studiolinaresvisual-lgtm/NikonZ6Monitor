@@ -32,10 +32,10 @@ enum CameraConnectionState: Equatable {
     }
 }
 
-/// Gestor USB (`ImageCaptureCore`) optimizado para máximo rendimiento y control físico libre en cámara:
-/// - Mantiene la Nikon Z6 II en su modo nativo de cámara (sin bloquear diales ni botón REC físico con Host Mode `0x90C2 = 1`).
-/// - Dedica el 100 % del ancho de banda USB al flujo Live View (`0x9203`) con política *drop-old-frames*.
-/// - Limpieza instantánea de estado al desconectar el cable USB.
+/// Gestor USB (`ImageCaptureCore`) híbrido para MonitorFlow v2.2:
+/// - Mantiene la cámara en modo físico libre (`0x90C2 = 0`) para usar diales, enfoque y exposición directo en el cuerpo.
+/// - Fuerza `RecordingMedia (0xD10B) = 0 (Tarjeta)` al conectar para evitar bloqueo en SDRAM.
+/// - Permite iniciar/detener grabación interna de video en la tarjeta con `0x920A` / `0x920B` mientras corre el Live View USB.
 @MainActor
 final class NikonUSBCameraManager: NSObject, ObservableObject {
 
@@ -48,6 +48,9 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
     @Published private(set) var frameResolution: String = "—"
     @Published private(set) var logs: [String] = []
     @Published private(set) var isLiveViewRunning: Bool = false
+    @Published private(set) var isRecordingMovie: Bool = false
+    @Published private(set) var recordingElapsedSeconds: Int = 0
+    @Published private(set) var statusBannerMessage: String?
 
     // MARK: - ImageCaptureCore y Cola Serializada USB
     private var deviceBrowser: ICDeviceBrowser?
@@ -62,6 +65,8 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
     private var consecutiveErrorCount: Int = 0
 
     private var priorityQueue: [(@escaping () -> Void) -> Void] = []
+    private var recordingTimer: Timer?
+    private var bannerClearWorkItem: DispatchWorkItem?
 
     private let decodeQueue = DispatchQueue(label: "com.monitorflow.jpeg.decode", qos: .userInteractive)
 
@@ -105,10 +110,11 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
         deviceBrowser = nil
     }
 
-    /// Limpia TODO el estado de UI, caché de frames y cola USB de inmediato al desconectar.
     private func resetDisconnectedState(keepBrowser: Bool) {
         shouldStreamLiveView = false
         isLiveViewRunning = false
+        stopRecordingTimer()
+        isRecordingMovie = false
         usbBusy = false
         decodeInFlight = false
         consecutiveBusyCount = 0
@@ -119,9 +125,38 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
         fps = 0
         lastLatencyMs = 0
         frameResolution = "—"
+        statusBannerMessage = nil
         if keepBrowser {
             connectionState = .searching
         }
+    }
+
+    private func startRecordingTimer() {
+        stopRecordingTimer()
+        recordingElapsedSeconds = 0
+        recordingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.recordingElapsedSeconds += 1
+            }
+        }
+    }
+
+    private func stopRecordingTimer() {
+        recordingTimer?.invalidate()
+        recordingTimer = nil
+        recordingElapsedSeconds = 0
+    }
+
+    private func showTemporaryBanner(_ text: String) {
+        statusBannerMessage = text
+        bannerClearWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.statusBannerMessage = nil
+            }
+        }
+        bannerClearWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
     }
 
     // MARK: - Cola Serializada USB
@@ -152,14 +187,14 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Live View en Modo Nativo de Cámara (Sin Bloquear Controles Físicos)
+    // MARK: - Live View + RecordingMedia = Tarjeta (0xD10B = 0) + Controles Físicos Libres
 
     func startLiveView(quality: LiveViewQuality? = nil) {
         if let quality { targetQuality = quality }
         guard let camera = connectedCamera else { return }
         let cameraName = camera.name ?? "Cámara USB"
 
-        // Paso 1: Asegurar Camera Mode (0x90C2 = 0) para que todos los diales y el botón REC de la cámara funcionen libremente
+        // Paso 1: Mantener controles físicos de la cámara libres (0x90C2 = 0)
         enqueuePriority { [weak self] done in
             guard let self else { done(); return }
             self.sendPTP(to: camera, opcode: .changeCameraMode, parameters: [0]) { code, _, _ in
@@ -170,7 +205,13 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
             }
         }
 
-        // Paso 2: Configurar calidad Live View (0xD1AC) usando el formato exacto del firmware
+        // Paso 2: Forzar RecordingMedia (0xD10B) = 0 (Tarjeta CFexpress/SD, nunca SDRAM)
+        enqueuePriority { [weak self] done in
+            guard let self else { done(); return }
+            self.setRecordingMediaToCard(on: camera, done: done)
+        }
+
+        // Paso 3: Configurar calidad Live View (0xD1AC) usando el tipo de dato exacto de la Z6 II
         enqueuePriority { [weak self] done in
             guard let self else { done(); return }
             self.sendPTP(to: camera, opcode: .getDevicePropDesc, parameters: [NikonPTPProperty.liveViewImageSize.rawValue]) { _, payload, _ in
@@ -203,7 +244,7 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
             }
         }
 
-        // Paso 3: Iniciar Live View (0x9201) y dedicar el 100 % del bus USB a los fotogramas
+        // Paso 4: Iniciar Live View (0x9201)
         enqueuePriority { [weak self] done in
             guard let self else { done(); return }
             self.sendPTP(to: camera, opcode: .startLiveView) { startCode, _, startError in
@@ -225,6 +266,35 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
                     self.connectionState = .streaming(cameraName)
 
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
+                        done()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lee el descriptor de `0xD10B` (`RecordingMedia`) y escribe `0` (Tarjeta) en su formato nativo.
+    private func setRecordingMediaToCard(on camera: ICCameraDevice, done: @escaping () -> Void) {
+        sendPTP(to: camera, opcode: .getDevicePropDesc, parameters: [NikonPTPProperty.recordingMedia.rawValue]) { [weak self] _, payload, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { done(); return }
+                let cardPayload: Data
+                if let desc = PTPDevicePropDescParser.parse(property: .recordingMedia, data: payload) {
+                    self.log("0xD10B actual=\(desc.currentValue), opciones=\(desc.supportedValues), tipo=\(desc.dataType)")
+                    cardPayload = desc.dataType.encode(0)
+                } else {
+                    var zero: UInt8 = 0
+                    cardPayload = Data(bytes: &zero, count: 1)
+                }
+
+                self.sendPTP(
+                    to: camera,
+                    opcode: .setDevicePropValue,
+                    parameters: [NikonPTPProperty.recordingMedia.rawValue],
+                    outData: cardPayload
+                ) { setCode, _, _ in
+                    Task { @MainActor [weak self] in
+                        self?.log("Set RecordingMedia 0xD10B=Tarjeta → \(self?.formatCode(setCode) ?? "—")")
                         done()
                     }
                 }
@@ -257,6 +327,105 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
             stopLiveView()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                 self?.startLiveView(quality: quality)
+            }
+        }
+    }
+
+    // MARK: - Grabación Interna de Video en Tarjeta (0x920A / 0x920B)
+
+    func toggleMovieRecording() {
+        guard let camera = connectedCamera else { return }
+        if isRecordingMovie {
+            stopMovieRecording(on: camera)
+        } else {
+            startMovieRecording(on: camera)
+        }
+    }
+
+    private func startMovieRecording(on camera: ICCameraDevice) {
+        // 1. Asegurar RecordingMedia = 0 (Tarjeta) y disparar 0x920A (StartMovieRecInCard)
+        enqueuePriority { [weak self] done in
+            guard let self else { done(); return }
+            self.setRecordingMediaToCard(on: camera) {
+                self.log("Iniciando grabación en tarjeta (0x920A)…")
+                self.sendPTP(to: camera, opcode: .startMovieRecInCard) { code, _, error in
+                    Task { @MainActor [weak self] in
+                        guard let self else { done(); return }
+                        if let error {
+                            self.log("Error 0x920A: \(error.localizedDescription)")
+                            self.showTemporaryBanner("Error USB al iniciar REC")
+                            done()
+                            return
+                        }
+
+                        self.log("StartMovieRecInCard (0x920A) → \(self.formatCode(code))")
+
+                        if code == nil || code == PTPResponseCode.ok.rawValue {
+                            self.isRecordingMovie = true
+                            self.startRecordingTimer()
+                            done()
+                            return
+                        }
+
+                        // Si la cámara rechazó 0x920A, intentar asegurar LiveViewSelector (0xD1A6) = 1 (Video) y reintentar una vez
+                        self.log("Reintentando tras verificar LiveViewSelector 0xD1A6=Video…")
+                        self.sendPTP(to: camera, opcode: .getDevicePropDesc, parameters: [NikonPTPProperty.liveViewSelector.rawValue]) { _, selPayload, _ in
+                            Task { @MainActor [weak self] in
+                                guard let self else { done(); return }
+                                let moviePayload: Data
+                                if let desc = PTPDevicePropDescParser.parse(property: .liveViewSelector, data: selPayload) {
+                                    self.log("0xD1A6 actual=\(desc.currentValue), tipo=\(desc.dataType)")
+                                    moviePayload = desc.dataType.encode(1)
+                                } else {
+                                    var one: UInt8 = 1
+                                    moviePayload = Data(bytes: &one, count: 1)
+                                }
+
+                                self.sendPTP(
+                                    to: camera,
+                                    opcode: .setDevicePropValue,
+                                    parameters: [NikonPTPProperty.liveViewSelector.rawValue],
+                                    outData: moviePayload
+                                ) { _, _, _ in
+                                    self.sendPTP(to: camera, opcode: .startMovieRecInCard) { retryCode, _, _ in
+                                        Task { @MainActor [weak self] in
+                                            guard let self else { done(); return }
+                                            self.log("Reintento 0x920A → \(self.formatCode(retryCode))")
+                                            if retryCode == nil || retryCode == PTPResponseCode.ok.rawValue {
+                                                self.isRecordingMovie = true
+                                                self.startRecordingTimer()
+                                            } else {
+                                                let hex = self.formatCode(retryCode)
+                                                self.showTemporaryBanner("Cámara bloqueó REC (\(hex)). Verifica palanca en Video y tarjeta.")
+                                            }
+                                            done()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopMovieRecording(on camera: ICCameraDevice) {
+        enqueuePriority { [weak self] done in
+            guard let self else { done(); return }
+            self.log("Deteniendo grabación de video (0x920B)…")
+            self.sendPTP(to: camera, opcode: .endMovieRec) { code, _, error in
+                Task { @MainActor [weak self] in
+                    guard let self else { done(); return }
+                    if let error {
+                        self.log("Error 0x920B: \(error.localizedDescription)")
+                    } else {
+                        self.log("EndMovieRec (0x920B) → \(self.formatCode(code))")
+                    }
+                    self.isRecordingMovie = false
+                    self.stopRecordingTimer()
+                    done()
+                }
             }
         }
     }
@@ -303,7 +472,6 @@ final class NikonUSBCameraManager: NSObject, ObservableObject {
                 self.consecutiveBusyCount = 0
                 let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000.0)
 
-                // Pedir el siguiente fotograma de inmediato para solapar USB y decodificación JPEG
                 self.drainNextUSBAction()
 
                 guard !self.decodeInFlight, !payload.isEmpty else { return }
@@ -438,7 +606,7 @@ extension NikonUSBCameraManager: ICCameraDeviceDelegate {
                 self.connectionState = .error("No se pudo abrir sesión USB")
                 return
             }
-            self.log("Sesión USB abierta con \(name). Iniciando Live View con controles físicos libres…")
+            self.log("Sesión USB abierta con \(name). Configurando tarjeta (0xD10B=0) y Live View…")
             self.connectionState = .connected(name)
             self.startLiveView()
         }
